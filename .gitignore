@@ -1,0 +1,8 @@
+*.o
+*.elf
+*.prx
+*.sfo
+EBOOT.PBP
+PBOOT.PBP
+Links2_strip.elf
+dist/
