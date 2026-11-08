@@ -5,9 +5,8 @@
 
 #include "links.h"
 #ifdef PSP
-#include <pspdebug.h>
 #include "psp_diag.h"
-#define PSP_DNS_LOG(...) do { pspDebugScreenPrintf(__VA_ARGS__); psp_diag_log("DNS", __VA_ARGS__); } while (0)
+#define PSP_DNS_LOG(...) do { psp_diag_log("DNS", __VA_ARGS__); } while (0)
 #else
 #define PSP_DNS_LOG(...) do { } while (0)
 #endif

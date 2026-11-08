@@ -17,7 +17,6 @@
 #include <pspsdk.h>
 #include <pspkernel.h>
 #include <pspdisplay.h>
-#include <pspdebug.h>
 #include "psp.h"
 #include "psp_diag.h"
 #include <stdarg.h>
@@ -52,7 +51,6 @@ extern "C" {
 #include <psp.h>
 #include <valloc.h>
 
-#define printf pspDebugScreenPrintf
 
 static volatile int sf_danzeffOn = 0;
 static volatile int s_BbRowOffset = 0, s_BbColOffset = 0;
@@ -875,7 +873,6 @@ int psp_resolution_get(int *x, int *y)
 	
 int render_thread(SceSize args, void *argp)
 {
-	pspDebugScreenPrintf("[Links2 GU] render start uid=%d\n", (int)sceKernelGetThreadId());
 	psp_diag_log("GU_THREAD", "render start uid=%d", (int)sceKernelGetThreadId());
 	(void)args;
 	(void)argp;
@@ -1016,7 +1013,6 @@ int render_thread(SceSize args, void *argp)
 
 		sceKernelDelayThread(1000); /* yield for 1 ms; rendering is dirty-flag driven */
 	}
-	pspDebugScreenPrintf("[Links2 GU] render exit uid=%d\n", (int)sceKernelGetThreadId());
 	psp_diag_log("GU_THREAD", "render exit uid=%d", (int)sceKernelGetThreadId());
 	return 0;
 }
@@ -1149,8 +1145,6 @@ static unsigned char *pspgu_init_driver(unsigned char *param, unsigned char *ign
 		g_render_thread_id = sceKernelCreateThread(
 			"Links2Render", render_thread, 45, 32 * 1024,
 			PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, NULL);
-		pspDebugScreenPrintf("[Links2 GU] create current=%d render=%d\n",
-			(int)current_id, (int)g_render_thread_id);
 		psp_diag_log("GU_THREAD", "CreateThread caller=%d result_uid=%d",
 			(int)current_id, (int)g_render_thread_id);
 		if (g_render_thread_id < 0) {
@@ -1158,8 +1152,6 @@ static unsigned char *pspgu_init_driver(unsigned char *param, unsigned char *ign
 			return stracpy((unsigned char *)"Unable to create PSP render thread.\n");
 		}
 		start_result = sceKernelStartThread(g_render_thread_id, 0, NULL);
-		pspDebugScreenPrintf("[Links2 GU] start render=%d result=%08X\n",
-			(int)g_render_thread_id, (unsigned int)start_result);
 		psp_diag_log("GU_THREAD", "StartThread target=%d result=%08X",
 			(int)g_render_thread_id, (unsigned int)start_result);
 		if (start_result < 0) {
@@ -1170,9 +1162,6 @@ static unsigned char *pspgu_init_driver(unsigned char *param, unsigned char *ign
 					(int)current_id, (int)g_render_thread_id);
 				delete_result = sceKernelDeleteThread(g_render_thread_id);
 			}
-			pspDebugScreenPrintf("[Links2 GU] start rollback caller=%d target=%d start=%08X delete=%08X\n",
-				(int)current_id, (int)g_render_thread_id,
-				(unsigned int)start_result, (unsigned int)delete_result);
 			psp_diag_log("GU_THREAD", "rollback caller=%d target=%d start=%08X delete=%08X",
 				(int)current_id, (int)g_render_thread_id,
 				(unsigned int)start_result, (unsigned int)delete_result);
@@ -1195,20 +1184,14 @@ static void pspgu_shutdown_driver(void)
 		int wait_result = 0;
 		int delete_result = 0;
 		g_render_thread_running = 0;
-		pspDebugScreenPrintf("[Links2 GU] shutdown current=%d render=%d\n",
-			(int)current_id, (int)render_id);
 		psp_diag_log("GU_THREAD", "shutdown caller=%d render=%d",
 			(int)current_id, (int)render_id);
 		if (render_id == current_id) {
 			/* Deleting the calling thread is invalid; the app is exiting. */
-			pspDebugScreenPrintf("[Links2 GU] skip self-delete caller=%d target=%d\n",
-				(int)current_id, (int)render_id);
 			psp_diag_log("GU_THREAD", "skip self-delete caller=%d target=%d",
 				(int)current_id, (int)render_id);
 		} else {
 			wait_result = sceKernelWaitThreadEnd(render_id, NULL);
-			pspDebugScreenPrintf("[Links2 GU] wait caller=%d target=%d result=%08X\n",
-				(int)sceKernelGetThreadId(), (int)render_id, (unsigned int)wait_result);
 			psp_diag_log("GU_THREAD", "WaitThreadEnd caller=%d target=%d result=%08X",
 				(int)sceKernelGetThreadId(), (int)render_id, (unsigned int)wait_result);
 			if (wait_result >= 0) {
@@ -1217,18 +1200,11 @@ static void pspgu_shutdown_driver(void)
 					psp_diag_log("GU_THREAD", "attempt DeleteThread caller=%d target=%d",
 						(int)delete_caller, (int)render_id);
 					delete_result = sceKernelDeleteThread(render_id);
-					pspDebugScreenPrintf("[Links2 GU] delete caller=%d target=%d result=%08X\n",
-						(int)delete_caller, (int)render_id, (unsigned int)delete_result);
 					psp_diag_log("GU_THREAD", "DeleteThread caller=%d target=%d result=%08X",
 						(int)delete_caller, (int)render_id, (unsigned int)delete_result);
-				} else {
-					pspDebugScreenPrintf("[Links2 GU] refused self-delete caller=%d target=%d\n",
-						(int)delete_caller, (int)render_id);
 				}
 			} else {
 				/* Do not issue DeleteThread for a worker not proven dormant. */
-				pspDebugScreenPrintf("[Links2 GU] not deleting caller=%d target=%d wait=%08X\n",
-					(int)sceKernelGetThreadId(), (int)render_id, (unsigned int)wait_result);
 			}
 		}
 		g_render_thread_id = -1;

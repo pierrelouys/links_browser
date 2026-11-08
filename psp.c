@@ -6,6 +6,7 @@
 #include <pspctrl.h>
 #include <pspdisplay.h>
 #include "psp.h"
+#include "psp_diag.h"
 
 volatile tBoolean g_PSPEnableRendering = truE;
 volatile tBoolean g_PSPEnableInput = truE;
@@ -23,9 +24,21 @@ int env_termsize(int *x, int *y)
     return 0;
 }
 
+static int psp_init_progress_screen_active = 1;
+
+void app_init_progress_screen_disable(void)
+{
+    psp_init_progress_screen_active = 0;
+}
+
 void app_init_progress(char *message)
 {
-    if (message) pspDebugScreenPrintf("Links2: %s\n", message);
+    if (!message) return;
+    psp_diag_log("INIT", "%s", message);
+    /* Keep pre-renderer initialization visible. Stop writing to the debug
+     * framebuffer once GU takes over, but continue recording every step. */
+    if (psp_init_progress_screen_active)
+        pspDebugScreenPrintf("Initializing: %s\n", message);
 }
 
 /* Used by legacy Links error paths; keep the PSP recovery gesture. */

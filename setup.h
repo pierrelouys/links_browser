@@ -35,7 +35,7 @@
 #endif
 
 #ifdef PSP
-#define LINKS_HOMEPAGE_URL "http://www.google.com/"
+#define LINKS_HOMEPAGE_URL "https://lite.duckduckgo.com/lite/"
 #else
 #define LINKS_HOMEPAGE_URL (!strcmp(language_name(current_language),"Czech") || !strcmp(language_name(current_language),"Slovak")?\
                     "http://links.twibright.com/index_cz.php":\

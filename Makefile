@@ -1,5 +1,11 @@
 # Standalone Links2 homebrew build for current PSPSDK / PSPDEV.
-# Native PSP GU backend.
+# TLS uses the bundled wolfSSL 5.9.4-stable source archive under third_party/.
+# The build is offline: no downloads, Git clones, submodules or external fetches.
+# No PSPRadio, SDL, POSIX-pthread or pspkit entropy/sweep objects are linked.
+
+# Use every online CPU by default; an explicit command-line -j value may override.
+NPROC := $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
+MAKEFLAGS += -j$(NPROC)
 
 TARGET = Links2
 EXTRA_TARGETS = EBOOT.PBP
@@ -8,13 +14,13 @@ PSP_EBOOT_TITLE = Links2 PSP
 PSPSDK = $(shell psp-config --pspsdk-path)
 
 INCDIR = . psp psp/danzeff psp/screen psp/vram
-# Keep the C dialect out of CFLAGS here: current PSPSDK build.mak copies
-# CFLAGS into CXXFLAGS before appending C++-specific options.
-CFLAGS = -O2 -G0 -Wall -DPSP -DHAVE_CONFIG_H -DDANZEFF_SCEGU
+TLS_VERSION = 5.9.4-stable
+TLS_BUILD = third_party/build/wolfssl
+
+CFLAGS = -O2 -G0 -Wall -DPSP -DHAVE_CONFIG_H -DDANZEFF_SCEGU -DHAVE_SSL \
+ -I$(TLS_BUILD)/include
 CXXFLAGS = -std=gnu++11 -fno-exceptions -fno-rtti
 
-# Browser core. Platform drivers are retained in source, but only PSP GU is
-# enabled by config.h and only this backend is linked into the EBOOT.
 LINKS_OBJS = \
  af_unix.o auth.o beos.o bfu.o block.o bookmarks.o builtin.o cache.o \
  charsets.o connect.o context.o cookies.o default.o dip.o directfb.o \
@@ -26,64 +32,75 @@ LINKS_OBJS = \
  regexp.o sched.o select.o session.o smb.o svgalib.o terminal.o tiff.o \
  types.o url.o view.o view_gr.o win32.o x.o xbm.o
 
-PSP_OBJS = psp_main.o psp.o psp_network.o psp_diag.o psp/pspgu.o \
+PSP_OBJS = psp_main.o psp.o psp_network.o psp_diag.o psp_tls.o psp/pspgu.o \
  psp/screen/Screen.o psp/vram/valloc.o psp/danzeff/danzeff.o
 
 OBJS = $(LINKS_OBJS) $(PSP_OBJS)
 
-# Keep third-party libraries first, followed by the only two PSP libraries
-# this project must add explicitly. PSPSDK build.mak appends its standard PSP
-# imports after LIBS, and the psp-gcc *lib specs append another set of SDK
-# imports (including pspnet_inet, pspnet_resolver, psputility, pspsdk,
-# pspmodinfo and pspuser) after the command-line libraries. NEVER list those
-# spec-provided libraries here: doing so splits their module stubs and makes
-# psp-fixup-imports report "stubs out of order".
-LIBS = -lstdc++ -lpng -ljpeg -lz -lm -lpspgum -lpspgu
-PSP_GCC_SPEC_LIBS = -lpsputility -lpsprtc -lpspnet_inet -lpspnet_resolver -lpspsdk -lpspmodinfo -lpspuser
+# Static wolfSSL must precede the libraries it references. PSP system import
+# stubs are supplied by psp-gcc specs and build.mak; do not list them twice.
+LIBDIR += $(TLS_BUILD)/lib
+LIBS = -lwolfssl -lstdc++ -lpng -ljpeg -lz -lm -lpspgum -lpspgu
 
-.PHONY: all clean dist
-all: EBOOT.PBP dist
+.PHONY: all tls-deps tls-check dist clean-dist clean-tls
+all: tls-check EBOOT.PBP dist
 
-# Current PSPSDK supplies compiler, system include paths and EBOOT packaging.
+# Verifies the pinned archive already bundled in this ZIP, unpacks it locally,
+# then builds/caches the PSP static library. This target never accesses network.
+tls-deps:
+	./tools/bootstrap-tls.sh
+
+tls-check: tls-deps
+	@test -f "$(TLS_BUILD)/lib/libwolfssl.a" || { \
+		echo "Missing PSP wolfSSL library. Run 'make tls-deps'." >&2; exit 1; }
+	@test -f "$(TLS_BUILD)/include/wolfssl/options.h" || { \
+		echo "Missing generated wolfSSL headers. Run 'make tls-deps'." >&2; exit 1; }
+	@test -f ca_bundle.h || { \
+		echo "Missing bundled root certificates: ca_bundle.h" >&2; exit 1; }
+	@grep -q '^#define CUSTOM_RAND_GENERATE_SEED links2_tls_seed' \
+		"$(TLS_BUILD)/include/wolfssl/options.h" || { \
+		echo "wolfSSL options do not match this PSP RNG hook; run 'make tls-deps'." >&2; exit 1; }
+	@grep -q '^#define NO_FILESYSTEM' "$(TLS_BUILD)/include/wolfssl/options.h"
+	@grep -q '^#define SINGLE_THREADED' "$(TLS_BUILD)/include/wolfssl/options.h"
+	@grep -q '^#define HAVE_ALPN' "$(TLS_BUILD)/include/wolfssl/options.h"
+	@grep -q '^#define HAVE_TLS_EXTENSIONS' "$(TLS_BUILD)/include/wolfssl/options.h"
+	@grep -q '^#define WC_RSA_PSS' "$(TLS_BUILD)/include/wolfssl/options.h"
+	@grep -q '^#define SIZEOF_LONG 4$$' "$(TLS_BUILD)/include/wolfssl/options.h" || { \
+		echo "wolfSSL options must define SIZEOF_LONG=4 for Allegrex." >&2; exit 1; }
+	@grep -q '^#define SIZEOF_LONG_LONG 8$$' "$(TLS_BUILD)/include/wolfssl/options.h" || { \
+		echo "wolfSSL options must define SIZEOF_LONG_LONG=8 for Allegrex." >&2; exit 1; }
+
+# Current PSPSDK supplies compiler, system include paths, default import libs
+# and EBOOT packaging. It also supplies the standard clean target.
 include $(PSPSDK)/lib/build.mak
 
-# Catch accidental explicit copies of libraries that psp-gcc supplies from
-# its specs. build.mak's own default libraries are intentionally not in this
-# list; these are the extra libraries supplied by the compiler driver.
-ifneq ($(filter $(PSP_GCC_SPEC_LIBS),$(LIBS)),)
-$(error Do not explicitly link PSP GCC spec libraries: $(filter $(PSP_GCC_SPEC_LIBS),$(LIBS)))
-endif
+# Keep the Allegrex integer ABI definitions after build.mak has set its flags.
+# wolfSSL types.h requires SIZEOF_LONG_LONG=8 for its CTC_SETTINGS selector.
+CFLAGS += -DSIZEOF_LONG=4 -DSIZEOF_LONG_LONG=8 -std=gnu89
+CXXFLAGS += -DGUSCREEN
 
-# Optional detailed traces:
-#   make clean && make LINK_VERBOSE=1 FIXUP_VERBOSE=1
+http.o jsint.o: psp_browser_compat.h
+
+$(TARGET).elf: | tls-check
+
 ifeq ($(LINK_VERBOSE),1)
 LDFLAGS += -v
 endif
-ifeq ($(FIXUP_VERBOSE),1)
-FIXUP = psp-fixup-imports -v
-endif
-
-# build.mak has already constructed CXXFLAGS from CFLAGS at this point.
-# Apply the legacy C dialect only to C compilation, avoiding a spurious
-# '-std=gnu89 is valid for C but not for C++' diagnostic from psp-g++.
-CFLAGS += -std=gnu89
-# Screen.cpp was historically built as libguscreen with this define.
-# Without it, sceGuInit/framebuffer setup is compiled out while pspgu.cpp
-# still submits GU lists, causing invalid memory accesses at startup.
-CXXFLAGS += -DGUSCREEN
-
-# Do not add Makefile as a normal prerequisite of $(TARGET).elf: the
-# PSPSDK build.mak link recipe uses $^, which would pass the literal
-# Makefile to the linker.  After changing build flags, run `make clean`.
 
 dist: EBOOT.PBP
 	mkdir -p dist/Links2/graphics dist/Links2/.links
 	cp EBOOT.PBP dist/Links2/EBOOT.PBP
 	cp graphics/*.png dist/Links2/graphics/
 	cp links.cfg html.cfg dist/Links2/.links/
+	cp .links/bookmarks.html dist/Links2/.links/bookmarks.html
 	cp dithertable.bin dist/Links2/
-	cp README.md CONTROLS.md dist/Links2/
+	cp README.md CONTROLS.md TLS.md MILESTONE-2.md MILESTONE-3.md dist/Links2/
 
-clean:
-	$(RM) $(OBJS) $(TARGET).elf $(TARGET).prx EBOOT.PBP
+clean-dist:
 	rm -rf dist
+
+# Keep the cached source archive, but discard the generated PSP wolfSSL build.
+# Run 'make tls-deps' afterwards to rebuild it from the already-cached source.
+clean-tls:
+	rm -rf "$(TLS_BUILD)"
+	$(RM) $(OBJS) $(TARGET).elf $(TARGET).prx EBOOT.PBP

@@ -9,6 +9,9 @@
 #ifdef G
 
 #include "links.h"
+#ifdef PSP
+#include "psp_diag.h"
+#endif
 
 #ifdef HAVE_ENDIAN_H
 #include <endian.h>
@@ -1119,18 +1122,17 @@ void _save_tables()
 		
 		if (ret == 65536)
 		{
-			pspDebugScreenPrintf("done. saved.\n");
-			wait_for_triangle("");
+			psp_diag_log("DITHER", "tables saved");
 		}
 		else
 		{
-			pspDebugScreenPrintf("write returns %d\n", ret);
+			psp_diag_log("DITHER", "table write failed count=%d", ret);
 			wait_for_triangle("error writing dither tables.");
 		}
 	}
 	else
 	{
-		pspDebugScreenPrintf("open returns -- errno = %d\n",  errno);
+		psp_diag_log("DITHER", "table open for write failed errno=%d", errno);
 		wait_for_triangle("error opening file to write dither tables.");
 	}
 }
@@ -1152,17 +1154,17 @@ void _load_tables()
 		
 		if (ret == 65536)
 		{
-			pspDebugScreenPrintf("Dither tables loaded from disk.\n");
+			psp_diag_log("DITHER", "tables loaded from disk");
 		}
 		else
 		{
-			pspDebugScreenPrintf("read returns %d\n", ret);
+			psp_diag_log("DITHER", "table read failed count=%d", ret);
 			wait_for_triangle("error reading dither tables.");
 		}
 	}
 	else
 	{
-		pspDebugScreenPrintf("dither table file not found. generating . . .");
+		psp_diag_log("DITHER", "table file missing; generating");
 		make_red_table(8,0,0,0);
 		_save_tables();
 		//wait_for_triangle("error opening file to read dither tables.");

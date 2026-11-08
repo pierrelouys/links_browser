@@ -174,8 +174,12 @@ x #endif*/
 #include <utime.h>
 
 #ifdef HAVE_SSL
+#ifdef PSP
+#include "psp_tls.h"
+#else
 #include <openssl/ssl.h>
 #include <openssl/rand.h>
+#endif
 #endif
 
 #if defined(G) 
@@ -1280,7 +1284,11 @@ void proxy_func(struct connection *);
 void https_func(struct connection *c);
 #ifdef HAVE_SSL
 void ssl_finish(void);
+#ifdef PSP
+SSL *getSSL(const char *hostname, int socket_fd);
+#else
 SSL *getSSL(void);
+#endif
 #endif
 
 /* file.c */

@@ -5,6 +5,9 @@
  */
 
 #include "links.h"
+#ifdef PSP
+#include "psp.h"
+#endif
 
 int retval = RET_OK;
 
@@ -320,6 +323,9 @@ void init(void)
 				retval = RET_SYNTAX;
 				goto ttt;
 			}
+#ifdef PSP
+			app_init_progress_screen_disable();
+#endif
 			app_init_progress("handle basic signals");
 			handle_basic_signals(NULL);
 			app_init_progress("init dither");
@@ -384,9 +390,6 @@ void terminate_all_subsystems(void)
 	if (!F) af_unix_close();
 	check_bottom_halves();
 	abort_all_downloads();
-#ifdef HAVE_SSL
-	ssl_finish();
-#endif
 	check_bottom_halves();
 	destroy_all_terminals();
 	check_bottom_halves();
@@ -395,6 +398,9 @@ void terminate_all_subsystems(void)
 	if (!F) free_all_itrms();
 	release_object(&dump_obj);
 	abort_all_connections();
+#ifdef HAVE_SSL
+	ssl_finish();
+#endif
 
 	free_all_caches();
 	if (init_b) save_url_history();

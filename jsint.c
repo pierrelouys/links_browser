@@ -31,6 +31,9 @@
 
 
 #include "links.h" 
+#ifdef PSP
+#include "psp_browser_compat.h"
+#endif
 
 #ifdef JS
 
@@ -1082,20 +1085,37 @@ unsigned char *js_upcall_document_last_modified(void *data, long document_id)
 }
 
 
+/* PSP's old links.cfg shipped a PSP 2.00 User-Agent override. Treat that
+ * exact value as the old default, not as a user-requested custom override. */
+static int js_use_default_useragent(void)
+{
+#ifdef PSP
+	return !http_bugs.fake_useragent || !(*http_bugs.fake_useragent) ||
+	    !strcmp((const char *)http_bugs.fake_useragent,
+	        "Mozilla/4.0 (PSP (PlayStation Portable); 2.00)");
+#else
+	return !http_bugs.fake_useragent || !(*http_bugs.fake_useragent);
+#endif
+}
+
 /* returns allocated string with user-agent */
 unsigned char *js_upcall_get_useragent(void *data)
 {
 	struct f_data_c *fd;
 	unsigned char *retval=init_str();
 	int l=0;
-	
+
 	if (!data)internal("js_upcall_get_useragent called with NULL pointer!");
 	fd=(struct f_data_c *)data;
 
-	if (!http_bugs.fake_useragent||!(*http_bugs.fake_useragent)) {
+	if (js_use_default_useragent()) {
+#ifdef PSP
+		add_to_str(&retval, &l, LINKS2_PSP_USER_AGENT);
+#else
 		add_to_str(&retval, &l, "Links (" VERSION_STRING "; ");
 		add_to_str(&retval, &l, system_name);
 		add_to_str(&retval, &l, ")");
+#endif
 	}
 	else {
 		add_to_str(&retval, &l, http_bugs.fake_useragent);
@@ -1108,36 +1128,49 @@ unsigned char *js_upcall_get_useragent(void *data)
 /* returns allocated string with browser name */
 unsigned char *js_upcall_get_appname(void)
 {
-	if (!http_bugs.fake_useragent||!(*http_bugs.fake_useragent))
+	if (js_use_default_useragent()) {
+#ifdef PSP
+		return stracpy("Netscape");
+#else
 		return stracpy("Links");
-	else
-		return stracpy(http_bugs.fake_useragent);
+#endif
+	}
+	return stracpy(http_bugs.fake_useragent);
 }
 
 
-/* returns allocated string with browser name */
+/* returns allocated string with browser code name */
 unsigned char *js_upcall_get_appcodename(void)
 {
-	if (!http_bugs.fake_useragent||!(*http_bugs.fake_useragent))
+	if (js_use_default_useragent()) {
+#ifdef PSP
+		return stracpy("Mozilla");
+#else
 		return stracpy("Links");
-	else
-		return stracpy(http_bugs.fake_useragent);
+#endif
+	}
+	return stracpy(http_bugs.fake_useragent);
 }
 
 
-/* returns allocated string with browser version: "version_number (system_name)" */
+/* returns allocated string with browser version */
 unsigned char *js_upcall_get_appversion(void)
 {
-	unsigned char *str;
-	int l=0;
-
-	if (http_bugs.fake_useragent&&(*http_bugs.fake_useragent))return stracpy(http_bugs.fake_useragent);
-	str=init_str();
-	add_to_str(&str,&l,VERSION_STRING);
-	add_to_str(&str,&l," (");
-	add_to_str(&str,&l,system_name);
-	add_to_str(&str,&l,")");
-	return str;
+	if (js_use_default_useragent()) {
+#ifdef PSP
+		return stracpy(LINKS2_PSP_USER_AGENT + 8); /* omit "Mozilla/" */
+#else
+		unsigned char *str;
+		int l=0;
+		str=init_str();
+		add_to_str(&str,&l,VERSION_STRING);
+		add_to_str(&str,&l," (");
+		add_to_str(&str,&l,system_name);
+		add_to_str(&str,&l,")");
+		return str;
+#endif
+	}
+	return stracpy(http_bugs.fake_useragent);
 }
 
 

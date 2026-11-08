@@ -7,9 +7,6 @@
 #ifdef PSP
 #include "psp_diag.h"
 #endif
-#ifdef PSP
-#include <pspdebug.h>
-#endif
 
 struct list_head downloads = {&downloads, &downloads};
 
@@ -105,8 +102,6 @@ unsigned char *get_err_msg(int state)
 	}
 	if (!(e = strerror(-state)) || !*e) goto unk;
 #ifdef PSP
-	pspDebugScreenPrintf("[Links2 ERR] state=%d errno=%d text=%s\n",
-		state, -state, e);
 	psp_diag_log("ERR", "get_err_msg state=%d errno=%d text=%s",
 		state, -state, e);
 #endif
@@ -2225,13 +2220,10 @@ void *create_session_info(int cp, unsigned char *url, unsigned char *framename, 
 	if (framename&&!strcmp(framename,"_blank")) l1=0;
 	*ll = 3 * sizeof(int) + l + l1;
 #ifdef PSP
-	pspDebugScreenPrintf("[Links2 INIT] create_session_info url=%s bytes=%d\n",
-		url, *ll);
 	psp_diag_log("SESSION", "create_session_info url=%s bytes=%d", url, *ll);
 #endif
 	i = mem_alloc(3 * sizeof(int) + l + l1);
 #ifdef PSP
-	pspDebugScreenPrintf("[Links2 INIT] session_info allocated ptr=%p\n", (void *)i);
 	psp_diag_log("SESSION", "session_info allocated ptr=%p bytes=%d",
 		(void *)i, *ll);
 #endif

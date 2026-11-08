@@ -6,9 +6,8 @@
 #include "links.h"
 #ifdef PSP
 #include <pspkernel.h>
-#include <pspdebug.h>
 #include "psp_diag.h"
-#define PSP_THREAD_LOG(...) do { pspDebugScreenPrintf(__VA_ARGS__); psp_diag_log("THREAD", __VA_ARGS__); } while (0)
+#define PSP_THREAD_LOG(...) do { psp_diag_log("THREAD", __VA_ARGS__); } while (0)
 static volatile int psp_background_thread_count;
 #endif
 

@@ -7,6 +7,7 @@ extern "C" {
 
 /* Focused persistent diagnostics for DNS, sockets and PSP thread lifecycle. */
 int psp_diag_init(void);
+int psp_diag_redirect_stdio(void);
 const char *psp_diag_path(void);
 void psp_diag_log(const char *tag, const char *format, ...);
 void psp_diag_close(void);

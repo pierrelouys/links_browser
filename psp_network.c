@@ -10,12 +10,12 @@
 #include <pspsdk.h>
 #include "psp_diag.h"
 
-#define PSP_NET_INIT_LOG(...) do { pspDebugScreenPrintf(__VA_ARGS__); psp_diag_log("NET_INIT", __VA_ARGS__); } while (0)
+#define PSP_NET_INIT_LOG(...) do { psp_diag_log("NET_INIT", __VA_ARGS__); } while (0)
 
 static int net_modules_loaded;
 static int inet_initialized;
 static int resolver_id = -1;
-static unsigned int resolver_buffer[1024 / sizeof(unsigned int)];
+static unsigned char resolver_buffer[1024];
 static int apctl_connect_requested;
 
 static int first_saved_profile(void)
@@ -80,6 +80,7 @@ int psp_network_init(void)
     }
 
     PSP_NET_INIT_LOG("Connecting with saved Wi-Fi profile %d...\n", profile);
+    pspDebugScreenPrintf("Connecting to Wi-Fi (profile %d)...\n", profile);
     result = sceNetApctlConnect(profile);
     if (result < 0) {
         PSP_NET_INIT_LOG("Wi-Fi connect request failed (%08X).\n", result);
@@ -101,6 +102,7 @@ int psp_network_init(void)
         }
         if (state == PSP_NET_APCTL_STATE_GOT_IP) {
             PSP_NET_INIT_LOG("Wi-Fi connected.\n");
+            pspDebugScreenPrintf("Wi-Fi connected.\n");
             return 0;
         }
         sceKernelDelayThread(100 * 1000);
@@ -108,6 +110,7 @@ int psp_network_init(void)
     }
 
     PSP_NET_INIT_LOG("Wi-Fi connection timed out; starting offline.\n");
+    pspDebugScreenPrintf("Wi-Fi timeout; starting offline.\n");
     return 1;
 }
 

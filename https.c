@@ -24,38 +24,60 @@
 #endif
 
 #ifdef HAVE_SSL
+#ifdef PSP
+
+SSL *getSSL(const char *hostname, int socket_fd)
+{
+    return psp_tls_new_client(hostname, socket_fd);
+}
+
+void ssl_finish(void)
+{
+    psp_tls_finish();
+}
+
+void https_func(struct connection *c)
+{
+    /* Marker: TCP must be connected before a wolfSSL session is created. */
+    c->ssl = (SSL *)-1;
+    http_func(c);
+}
+
+#else
 
 SSL_CTX *context = NULL;
 
 SSL *getSSL(void)
 {
-	if (!context) {
-		char f_randfile[PATH_MAX];
-
-		const char *f = RAND_file_name(f_randfile, sizeof(f_randfile));
-		if (f && RAND_egd(f)<0) {
-			/* Not an EGD, so read and write to it */
-			if (RAND_load_file(f_randfile, -1))
-				RAND_write_file(f_randfile);
-		}
-		SSLeay_add_ssl_algorithms();
-		context = SSL_CTX_new(SSLv23_client_method());
-		SSL_CTX_set_options(context, SSL_OP_ALL);
-		SSL_CTX_set_default_verify_paths(context);
-	}
-	return (SSL_new(context));
+    if (!context) {
+        char f_randfile[PATH_MAX];
+        const char *f = RAND_file_name(f_randfile, sizeof(f_randfile));
+        if (f && RAND_egd(f) < 0) {
+            if (RAND_load_file(f_randfile, -1)) RAND_write_file(f_randfile);
+        }
+        SSLeay_add_ssl_algorithms();
+        context = SSL_CTX_new(SSLv23_client_method());
+        SSL_CTX_set_options(context, SSL_OP_ALL);
+        SSL_CTX_set_default_verify_paths(context);
+    }
+    return SSL_new(context);
 }
+
 void ssl_finish(void)
 {
-	if (context) SSL_CTX_free(context);
+    if (context) {
+        SSL_CTX_free(context);
+        context = NULL;
+    }
 }
 
 void https_func(struct connection *c)
 {
-	c->ssl = (void *)-1;
-	http_func(c);
+    c->ssl = (void *)-1;
+    http_func(c);
 }
 
+#endif
 #else
 
 void https_func(struct connection *c)

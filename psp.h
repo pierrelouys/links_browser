@@ -16,7 +16,7 @@
 #define PSP_SCREEN_WIDTH 480
 #define PSP_SCREEN_HEIGHT 272
 #define PSP_LINE_SIZE 512
-#define HOMEPAGE_URL "http://www.google.com/"
+#define HOMEPAGE_URL "https://lite.duckduckgo.com/lite/"
 #define PSP_16BPP 0
 
 #define PSPVIRT_PIXEL_FORMAT_NUMBER 5650
@@ -55,6 +55,7 @@ extern "C" {
 #endif
 int env_termsize(int *x, int *y);
 void app_init_progress(char *message);
+void app_init_progress_screen_disable(void);
 void wait_for_triangle(const char *message);
 void psp_reset_graphic_mode(void);
 #ifdef __cplusplus

@@ -1,0 +1,72 @@
+#!/bin/sh
+# Build only the static wolfSSL library needed by Links2, from the cached
+# upstream source release tarball. No Git clone, submodules or pspkit sources.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+VERSION=5.9.4-stable
+SRC="$ROOT/third_party/wolfssl-$VERSION"
+OUT="$ROOT/third_party/build/wolfssl"
+WORK="$ROOT/third_party/build/wolfssl-cmake"
+PSPDEV=${PSPDEV:-}
+
+if [ -z "$PSPDEV" ] || [ ! -f "$PSPDEV/psp/share/pspdev.cmake" ]; then
+    echo "PSPDEV must point to your PSPDEV toolchain root." >&2
+    exit 1
+fi
+[ -f "$SRC/CMakeLists.txt" ] || {
+    echo "wolfSSL source is missing. Run tools/bootstrap-tls.sh first." >&2
+    exit 1
+}
+
+# Match the settings expected by psp_tls.c and the PSP target. The custom seed
+# hook is implemented by psp_tls.c; all X.509 and hostname checks remain in
+# wolfSSL / the Links callback.
+DEFS="NO_WRITEV NO_DEV_RANDOM NO_FILESYSTEM SINGLE_THREADED WOLFSSL_USER_IO SIZEOF_LONG=4 SIZEOF_LONG_LONG=8 SP_INT_BITS=4096 WOLFSSL_ALT_CERT_CHAINS WOLFSSL_ASN_ALLOW_0_SERIAL HAVE_SNI CUSTOM_RAND_GENERATE_SEED=links2_tls_seed USER_TICKS"
+# The PSP toolchain defines __PSP__ for target compilation. wolfSSL 5.9.4
+# calls getpid() in its RNG fork-detection path; the forced compatibility
+# header maps that POSIX-only call to sceKernelGetThreadId().
+CFLAGS="${EXTRA_CFLAGS:-} -O2 -include $ROOT/tools/wolfssl_seed.h"
+for d in $DEFS; do CFLAGS="$CFLAGS -D$d"; done
+export CFLAGS
+
+rm -rf "$WORK" "$OUT"
+cmake -Wno-dev -S "$SRC" -B "$WORK" \
+    -DCMAKE_TOOLCHAIN_FILE="$PSPDEV/psp/share/pspdev.cmake" \
+    -DCMAKE_INSTALL_PREFIX="$OUT" \
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DWOLFSSL_CRYPT_TESTS=OFF -DWOLFSSL_EXAMPLES=OFF \
+    -DWOLFSSL_CURL=OFF -DWOLFSSL_TLS13=yes -DWOLFSSL_RSA_PSS=yes \
+    -DWOLFSSL_CURVE25519=yes -DWOLFSSL_ED25519=yes \
+    -DWOLFSSL_SNI=yes -DWOLFSSL_ALPN=yes -DWOLFSSL_CHACHA=yes -DWOLFSSL_POLY1305=yes \
+    -DWARNING_C_FLAGS=-w >/dev/null
+NPROC=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
+cmake --build "$WORK" --parallel "$NPROC"
+cmake --install "$WORK" >/dev/null
+rm -rf "$WORK"
+
+OPTS="$OUT/include/wolfssl/options.h"
+[ -f "$OPTS" ] || { echo "wolfSSL options.h was not installed" >&2; exit 1; }
+FRAG=""
+for d in $DEFS; do
+    FRAG="$FRAG#undef ${d%%=*}
+#define $(echo "$d" | tr '=' ' ')
+"
+done
+awk -v frag="$FRAG" '
+    { line[NR] = $0; if ($0 ~ /^#ifdef __cplusplus/) last = NR }
+    END { for (i = 1; i <= NR; i++) { if (i == last) printf "%s", frag; print line[i] } }
+' "$OPTS" >"$OPTS.tmp" && mv "$OPTS.tmp" "$OPTS"
+
+for d in SIZEOF_LONG SIZEOF_LONG_LONG WOLFSSL_TLS13 HAVE_CURVE25519 HAVE_ED25519 HAVE_CHACHA WOLFSSL_ALT_CERT_CHAINS WOLFSSL_ASN_ALLOW_0_SERIAL HAVE_SNI HAVE_ALPN HAVE_TLS_EXTENSIONS WC_RSA_PSS SP_INT_BITS WOLFSSL_USER_IO USER_TICKS NO_FILESYSTEM SINGLE_THREADED; do
+    grep -qE "^#define $d([[:space:]]|$)" "$OPTS" || {
+        echo "wolfSSL option missing after build: $d" >&2
+        exit 1
+    }
+done
+grep -q '^#define CUSTOM_RAND_GENERATE_SEED links2_tls_seed' "$OPTS" || {
+    echo "wolfSSL custom PSP seed hook missing" >&2
+    exit 1
+}
+
+echo "wolfSSL $VERSION built for PSP in $OUT"

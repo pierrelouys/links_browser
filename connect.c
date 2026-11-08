@@ -5,10 +5,9 @@
 
 #include "links.h"
 #ifdef PSP
-#include <pspdebug.h>
 #include "psp_diag.h"
 #include "psp_net_compat.h"
-#define PSP_NET_LOG(...) do { pspDebugScreenPrintf(__VA_ARGS__); psp_diag_log("NET", __VA_ARGS__); } while (0)
+#define PSP_NET_LOG(...) do { psp_diag_log("NET", __VA_ARGS__); } while (0)
 #else
 #define PSP_NET_LOG(...) do { } while (0)
 #endif
@@ -130,30 +129,124 @@ int get_pasv_socket(struct connection *c, int cc, int *sock, unsigned char *port
 }
 
 #ifdef HAVE_SSL
+#ifdef PSP
+/* wolfSSL's callbacks are driven by Links' existing fd event loop.  Do not
+ * retry a failed TLS handshake by silently falling back to plaintext. */
+static void psp_ssl_handshake_step(struct connection *c);
+
+static void psp_ssl_handshake_step(struct connection *c)
+{
+    struct conn_info *b = (struct conn_info *)c->buffer;
+    int fd, result, error;
+    if (!b || !b->sock || !c->ssl || c->ssl == (SSL *)-1) {
+        psp_diag_log("TLS_HANDSHAKE", "invalid handshake state c=%p ssl=%p buffer=%p",
+            c, c ? c->ssl : NULL, c ? c->buffer : NULL);
+        setcstate(c, S_SSL_ERROR);
+        abort_connection(c);
+        return;
+    }
+    fd = *b->sock;
+    set_handlers(fd, NULL, NULL, NULL, NULL);
+    result = wolfSSL_connect(c->ssl);
+    if (result == WOLFSSL_SUCCESS) {
+        psp_diag_log("TLS_HANDSHAKE", "success host=%s version=%s cipher=%s fd=%d",
+            c->url, wolfSSL_get_version(c->ssl), wolfSSL_get_cipher(c->ssl), fd);
+#ifdef HAVE_ALPN
+        {
+            char *protocol = NULL;
+            unsigned short protocol_len = 0;
+            if (wolfSSL_ALPN_GetProtocol(c->ssl, &protocol, &protocol_len) == WOLFSSL_SUCCESS &&
+                protocol && protocol_len) {
+                psp_diag_log("TLS_ALPN", "selected=%.*s fd=%d", (int)protocol_len, protocol, fd);
+            } else {
+                psp_diag_log("TLS_ALPN", "no ALPN selection; HTTP/1.1 fallback fd=%d", fd);
+            }
+        }
+#endif
+        c->buffer = NULL;
+        b->func(c);
+        mem_free(b);
+        return;
+    }
+    error = wolfSSL_get_error(c->ssl, result);
+    if (error == WOLFSSL_ERROR_WANT_READ) {
+        psp_diag_log("TLS_HANDSHAKE", "pending WANT_READ fd=%d wolfssl_error=%d", fd, error);
+        setcstate(c, S_SSL_NEG);
+        /* Only read readiness drives a WANT_READ handshake retry. Socket
+         * errors are surfaced by the actual recv() call inside wolfSSL. */
+        set_handlers(fd, (void (*)(void *))psp_ssl_handshake_step, NULL, NULL, c);
+        return;
+    }
+    if (error == WOLFSSL_ERROR_WANT_WRITE) {
+        psp_diag_log("TLS_HANDSHAKE", "pending WANT_WRITE fd=%d wolfssl_error=%d", fd, error);
+        setcstate(c, S_SSL_NEG);
+        /* Do not arm exceptfds: PPSSPP can report it spuriously alongside
+         * readable data, and SO_ERROR=0 is not a TLS failure. */
+        set_handlers(fd, NULL, (void (*)(void *))psp_ssl_handshake_step, NULL, c);
+        return;
+    }
+    psp_diag_log("TLS_HANDSHAKE", "failed host=%s fd=%d result=%d wolfssl_error=%d",
+        c->url, fd, result, error);
+    setcstate(c, S_SSL_ERROR);
+    abort_connection(c);
+}
+
+static void psp_ssl_begin(struct connection *c)
+{
+    struct conn_info *b = (struct conn_info *)c->buffer;
+    unsigned char *host;
+    if (!b || !b->sock) {
+        psp_diag_log("TLS_HANDSHAKE", "cannot start without connection info");
+        setcstate(c, S_SSL_ERROR);
+        abort_connection(c);
+        return;
+    }
+    if (c->ssl == (SSL *)-1) {
+        host = get_host_name(c->url);
+        if (!host) {
+            psp_diag_log("TLS_HANDSHAKE", "cannot extract hostname url=%s", c->url);
+            setcstate(c, S_SSL_ERROR);
+            abort_connection(c);
+            return;
+        }
+        c->ssl = getSSL((const char *)host, *b->sock);
+        mem_free(host);
+        if (!c->ssl) {
+            psp_diag_log("TLS_HANDSHAKE", "wolfSSL session creation failed url=%s fd=%d",
+                c->url, *b->sock);
+            setcstate(c, S_SSL_ERROR);
+            abort_connection(c);
+            return;
+        }
+    }
+    psp_ssl_handshake_step(c);
+}
+
 void ssl_want_read(struct connection *c)
 {
-	int sslerror;
-	struct conn_info *b = c->buffer;
-
-	if (c->no_tsl) c->ssl->options |= SSL_OP_NO_TLSv1;
-	sslerror = SSL_get_error(c->ssl, SSL_connect(c->ssl));
-	switch (sslerror) {
-		case SSL_ERROR_NONE:
-			c->buffer = NULL;
-			b->func(c);
-			mem_free(b);
-		case SSL_ERROR_WANT_READ:
-			break;
-		default:
-#ifdef PSP
-			pspDebugScreenPrintf("ssl_want_read: SSL Error = %d", sslerror);
-			wait_for_triangle("SSL Error");
-#endif
-			c->no_tsl++;
-			setcstate(c, S_SSL_ERROR);
-			retry_connection(c);
-	}
+    psp_ssl_handshake_step(c);
 }
+#else
+void ssl_want_read(struct connection *c)
+{
+    int sslerror;
+    struct conn_info *b = c->buffer;
+    sslerror = SSL_get_error(c->ssl, SSL_connect(c->ssl));
+    switch (sslerror) {
+        case SSL_ERROR_NONE:
+            c->buffer = NULL;
+            b->func(c);
+            mem_free(b);
+            return;
+        case SSL_ERROR_WANT_READ:
+            break;
+        default:
+            c->no_tsl++;
+            setcstate(c, S_SSL_ERROR);
+            retry_connection(c);
+    }
+}
+#endif
 #endif
 
 void dns_found(struct connection *c, int state)
@@ -230,29 +323,27 @@ void dns_found(struct connection *c, int state)
 			s, connect_errno, c->url);
 	} else {
 #ifdef HAVE_SSL
-		if(c->ssl) {
+		if (c->ssl) {
+#ifdef PSP
+			psp_ssl_begin(c);
+			return;
+#else
 			int sslerror;
 			c->ssl = getSSL();
-			SSL_set_fd(c->ssl,s);
-			if (c->no_tsl) c->ssl->options |= SSL_OP_NO_TLSv1;
+			SSL_set_fd(c->ssl, s);
 			sslerror = SSL_get_error(c->ssl, SSL_connect(c->ssl));
-			switch (sslerror) {
-				case SSL_ERROR_WANT_READ:
-					setcstate(c, S_SSL_NEG);
-					set_handlers(s, (void(*)(void *))ssl_want_read, NULL, (void(*)(void *))exception, c);
-					return;
-				case SSL_ERROR_NONE:
-					break;
-				default:
-#ifdef PSP
-					pspDebugScreenPrintf("dns_found: SSL Error = %d", sslerror);
-					wait_for_triangle("SSL Error");
-#endif
-					c->no_tsl++;
-					setcstate(c, S_SSL_ERROR);
-					retry_connection(c);
-					return;
+			if (sslerror == SSL_ERROR_WANT_READ) {
+				setcstate(c, S_SSL_NEG);
+				set_handlers(s, (void(*)(void *))ssl_want_read, NULL,
+					(void(*)(void *))exception, c);
+				return;
 			}
+			if (sslerror != SSL_ERROR_NONE) {
+				setcstate(c, S_SSL_ERROR);
+				retry_connection(c);
+				return;
+			}
+#endif
 		}
 #endif
 		c->buffer = NULL;
@@ -312,29 +403,27 @@ void connected(struct connection *c)
 		PSP_NET_LOG("[Links2 NET] TCP connect completed fd=%d url=%s\n",
 			fd, c->url);
 #ifdef HAVE_SSL
-		if(c->ssl) {
+		if (c->ssl) {
+#ifdef PSP
+			psp_ssl_begin(c);
+			return;
+#else
 			int sslerror;
 			c->ssl = getSSL();
 			SSL_set_fd(c->ssl, *b->sock);
-			if (c->no_tsl) c->ssl->options |= SSL_OP_NO_TLSv1;
 			sslerror = SSL_get_error(c->ssl, SSL_connect(c->ssl));
-			switch (sslerror) {
-				case SSL_ERROR_WANT_READ:
-					setcstate(c, S_SSL_NEG);
-					set_handlers(*b->sock, (void(*)(void *))ssl_want_read, NULL, (void(*)(void *))exception, c);
-					return;
-				case SSL_ERROR_NONE:
-					break;
-				default:
-#ifdef PSP
-					pspDebugScreenPrintf("connected: SSL Error = %d", sslerror);
-					wait_for_triangle("SSL Error");
-#endif
-					c->no_tsl++;
-					setcstate(c, S_SSL_ERROR);
-					retry_connection(c);
-					return;
+			if (sslerror == SSL_ERROR_WANT_READ) {
+				setcstate(c, S_SSL_NEG);
+				set_handlers(*b->sock, (void(*)(void *))ssl_want_read, NULL,
+					(void(*)(void *))exception, c);
+				return;
 			}
+			if (sslerror != SSL_ERROR_NONE) {
+				setcstate(c, S_SSL_ERROR);
+				retry_connection(c);
+				return;
+			}
+#endif
 		}
 #endif
 		c->buffer = NULL;
@@ -369,19 +458,42 @@ void write_select(struct connection *c)
 #ifdef HAVE_SSL
 	if(c->ssl) {
 		if ((wr = SSL_write(c->ssl, wb->data + wb->pos, wb->len - wb->pos)) <= 0) {
-			int err;
-			if ((err = SSL_get_error(c->ssl, wr)) != SSL_ERROR_WANT_WRITE) {
+			int err = SSL_get_error(c->ssl, wr);
+			if (err == SSL_ERROR_WANT_WRITE) {
 #ifdef PSP
-				pspDebugScreenPrintf("write_select: SSL Error = %d", err);
-				wait_for_triangle("SSL Error");
+				set_handlers(wb->sock, NULL, (void (*)(void *))write_select, NULL, c);
+#else
+				set_handlers(wb->sock, NULL, (void (*)(void *))write_select,
+					(void (*)(void *))exception, c);
 #endif
+				return;
+			}
+			if (err == SSL_ERROR_WANT_READ) {
+#ifdef PSP
+				set_handlers(wb->sock, (void (*)(void *))write_select, NULL, NULL, c);
+#else
+				set_handlers(wb->sock, (void (*)(void *))write_select, NULL,
+					(void (*)(void *))exception, c);
+#endif
+				return;
+			}
+			{
+#ifdef PSP
+				psp_diag_log("TLS_IO", "SSL_write failed fd=%d result=%d wolfssl_error=%d host_url=%s",
+					wb->sock, wr, err, c->url ? (const char *)c->url : "(null)");
+				setcstate(c, S_SSL_ERROR);
+				abort_connection(c);
+#else
 				setcstate(c, wr ? (err == SSL_ERROR_SYSCALL ? -errno : S_SSL_ERROR) : S_CANT_WRITE);
 				if (!wr || err == SSL_ERROR_SYSCALL) retry_connection(c);
 				else abort_connection(c);
+#endif
 				return;
 			}
-			else return;
 		}
+#ifdef PSP
+		psp_diag_log("TLS_IO", "SSL_write fd=%d bytes=%d url=%s", wb->sock, wr, c->url);
+#endif
 	} else
 #endif
 		if ((wr = write(wb->sock, wb->data + wb->pos, wb->len - wb->pos)) <= 0) {
@@ -430,10 +542,21 @@ void write_to_socket(struct connection *c, int s, unsigned char *data, int len, 
 	memcpy(wb->data, data, len);
 	if (c->buffer) mem_free(c->buffer);
 	c->buffer = wb;
-	set_handlers(s, NULL, (void (*)(void*))write_select, (void (*)(void*))exception, c);  /* code review */
+#ifdef PSP
+	if (c->ssl)
+		set_handlers(s, NULL, (void (*)(void*))write_select, NULL, c);
+	else
+		set_handlers(s, NULL, (void (*)(void*))write_select,
+			(void (*)(void*))exception, c);
+#else
+	set_handlers(s, NULL, (void (*)(void*))write_select, (void (*)(void*))exception, c);
+#endif
 }
 
-#define READ_SIZE	64240
+/* A 64 KiB read allocation per active connection is wasteful on PSP-1000.
+ * TLS plaintext records are at most 16 KiB; smaller reads are naturally
+ * accumulated by Links' existing HTTP parser without changing semantics. */
+#define READ_SIZE	16384
 
 void read_select(struct connection *c)
 {
@@ -453,22 +576,41 @@ void read_select(struct connection *c)
 #ifdef HAVE_SSL
 	if(c->ssl) {
 		if ((rd = SSL_read(c->ssl, rb->data + rb->len, READ_SIZE)) <= 0) {
-			int err;
-			if ((err = SSL_get_error(c->ssl, rd)) == SSL_ERROR_WANT_READ) {
+			int err = SSL_get_error(c->ssl, rd);
+			if (err == SSL_ERROR_WANT_READ) {
 				read_from_socket(c, rb->sock, rb, rb->done);
 				return;
 			}
-			if (rb->close && !rd) {
+			if (err == SSL_ERROR_WANT_WRITE) {
+#ifdef PSP
+				set_handlers(rb->sock, NULL, (void (*)(void *))read_select, NULL, c);
+#else
+				set_handlers(rb->sock, NULL, (void (*)(void *))read_select,
+					(void (*)(void *))exception, c);
+#endif
+				return;
+			}
+			if (!rd && (rb->close || err == SSL_ERROR_ZERO_RETURN)) {
 				rb->close = 2;
 				rb->done(c, rb);
 				return;
 			}
+#ifdef PSP
+			psp_diag_log("TLS_IO", "SSL_read failed fd=%d result=%d wolfssl_error=%d host_url=%s",
+				rb->sock, rd, err, c->url ? (const char *)c->url : "(null)");
+			setcstate(c, S_SSL_ERROR);
+			abort_connection(c);
+#else
 			setcstate(c, rd ? (err == SSL_ERROR_SYSCALL ? -errno : S_SSL_ERROR) : S_CANT_READ);
 			/*mem_free(rb);*/
 			if (!rd || err == SSL_ERROR_SYSCALL) retry_connection(c);
 			else abort_connection(c);
+#endif
 			return;
 		}
+#ifdef PSP
+		psp_diag_log("TLS_IO", "SSL_read fd=%d bytes=%d url=%s", rb->sock, rd, c->url);
+#endif
 	} else
 #endif
 		if ((rd = read(rb->sock, rb->data + rb->len, READ_SIZE)) <= 0) {
@@ -516,9 +658,22 @@ void read_from_socket(struct connection *c, int s, struct read_buffer *buf, void
 {
 	buf->done = read_func;
 	buf->sock = s;
+#ifdef PSP
+	if (c->ssl)
+		psp_diag_log("TLS_IO", "arm SSL read fd=%d conn_fd=%d buffered=%d url=%s",
+			s, c->sock1, buf->len, c->url ? (const char *)c->url : "(null)");
+#endif
 	if (c->buffer && buf != c->buffer) mem_free(c->buffer);
 	c->buffer = buf;
-	set_handlers(s, (void (*)(void*))read_select, NULL, (void (*)(void*))exception, c); /* code review */
+#ifdef PSP
+	if (c->ssl)
+		set_handlers(s, (void (*)(void*))read_select, NULL, NULL, c);
+	else
+		set_handlers(s, (void (*)(void*))read_select, NULL,
+			(void (*)(void*))exception, c);
+#else
+	set_handlers(s, (void (*)(void*))read_select, NULL, (void (*)(void*))exception, c);
+#endif
 }
 
 void kill_buffer_data(struct read_buffer *rb, int n)

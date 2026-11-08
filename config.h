@@ -54,6 +54,10 @@
 /* The number of bytes in a long.  */
 #define SIZEOF_LONG 4
 
+/* Allegrex uses 32-bit long and 64-bit long long.  wolfSSL's big integer
+   type selection needs the latter explicitly. */
+#define SIZEOF_LONG_LONG 8
+
 /* The number of bytes in a short.  */
 #define SIZEOF_SHORT 2
 

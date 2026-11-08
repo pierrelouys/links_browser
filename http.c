@@ -5,6 +5,12 @@
  */
 
 #include "links.h"
+#ifdef PSP
+#include "psp_browser_compat.h"
+#endif
+#ifdef PSP
+#include "psp_diag.h"
+#endif
 
 struct http_connection_info {
 	int bl_flags;
@@ -241,7 +247,19 @@ void http_send_header(struct connection *c)
 		add_to_str(&hdr, &l, "\r\n");
 	}
 	add_to_str(&hdr, &l, "User-Agent: ");
-	if (!(*http_bugs.fake_useragent)) {
+	if (!(*http_bugs.fake_useragent)
+#ifdef PSP
+	    || !strcmp((const char *)http_bugs.fake_useragent,
+	        "Mozilla/4.0 (PSP (PlayStation Portable); 2.00)")
+#endif
+	    ) {
+#ifdef PSP
+		/* The 2007 Links UA is rejected or downgraded by browser-support
+		 * gates on modern sites (Google's update-browser page is one example).
+		 * Request the mobile HTML path; Links still renders only its own HTML
+		 * subset and does not pretend to implement Chromium. */
+		add_to_str(&hdr, &l, LINKS2_PSP_USER_AGENT "\r\n");
+#else
 		add_to_str(&hdr, &l, "Links (" VERSION_STRING "; ");
 		add_to_str(&hdr, &l, system_name);
 		if (!F && !list_empty(terminals)) {
@@ -262,6 +280,7 @@ void http_send_header(struct connection *c)
 		}
 #endif
 		add_to_str(&hdr, &l, ")\r\n");
+#endif
 	}
 	else {
 		add_to_str(&hdr, &l, http_bugs.fake_useragent);
@@ -318,7 +337,9 @@ void http_send_header(struct connection *c)
 		break;
 	}
 	
-	add_to_str(&hdr, &l, "Accept: */*\r\n");
+	add_to_str(&hdr, &l, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n");
+	/* This legacy renderer has no gzip/deflate/Brotli response decoder. */
+	add_to_str(&hdr, &l, "Accept-Encoding: identity\r\n");
 	if (!(accept_charset)) {
 		int i;
 		unsigned char *cs, *ac;
@@ -506,7 +527,14 @@ void read_http_data(struct connection *c, struct read_buffer *rb)
 				
 	}
 	read_more:
-	read_from_socket(c, c->sock1, rb, read_http_data);
+#ifdef PSP
+	/* The read buffer owns the descriptor that produced its bytes.  Do not
+	 * use c->sock1: scheduler/keepalive bookkeeping may change it while
+	 * a response body is still being consumed. */
+	psp_diag_log("HTTP", "body read pending fd=%d conn_fd=%d buffered=%d chunk_remaining=%ld",
+		rb->sock, c->sock1, rb->len, info->chunk_remaining);
+#endif
+	read_from_socket(c, rb->sock, rb, read_http_data);
 	setcstate(c, S_TRANS);
 }
 
@@ -564,17 +592,67 @@ void http_got_header(struct connection *c, struct read_buffer *rb)
 		return;
 	}
 	if (!a) {
-		read_from_socket(c, c->sock1, rb, http_got_header);
+		read_from_socket(c, rb->sock, rb, http_got_header);
 		setcstate(c, state);
 		return;
 	}
 	if (get_http_code(rb->data, &h, &version) || h == 101) {
+#ifdef PSP
+		psp_diag_log("HTTP", "invalid/unsupported status line url=%s", c->url);
+#endif
 		setcstate(c, S_HTTP_ERROR);
 		abort_connection(c);
 		return;
 	}
+#ifdef PSP
+	psp_diag_log("HTTP", "response status=%d version=%d header_bytes=%d url=%s",
+		h, version, a, c->url);
+#endif
+	/* Consume all informational responses (100 Continue, 102 Processing,
+	 * 103 Early Hints, etc.) before parsing the final response. 101 Upgrade
+	 * was rejected above because this client has no protocol-upgrade path. */
+	if (h >= 100 && h < 200) {
+#ifdef PSP
+		psp_diag_log("HTTP", "interim response=%d url=%s", h, c->url);
+#endif
+		if (h == 100) state = S_PROC;
+		kill_buffer_data(rb, a);
+		goto again;
+	}
 	head = mem_alloc(a + 1);
 	memcpy(head, rb->data, a); head[a] = 0;
+#ifdef PSP
+	{
+		unsigned char *content_type = parse_http_header(head, "Content-Type", NULL);
+		unsigned char *content_length = parse_http_header(head, "Content-Length", NULL);
+		unsigned char *transfer_encoding = parse_http_header(head, "Transfer-Encoding", NULL);
+		unsigned char *content_encoding = parse_http_header(head, "Content-Encoding", NULL);
+		psp_diag_log("HTTP", "final headers status=%d content_type=%s content_length=%s transfer=%s encoding=%s url=%s",
+			h,
+			content_type ? (const char *)content_type : "(none)",
+			content_length ? (const char *)content_length : "(none)",
+			transfer_encoding ? (const char *)transfer_encoding : "(none)",
+			content_encoding ? (const char *)content_encoding : "(none)", c->url);
+		if (content_type) mem_free(content_type);
+		if (content_length) mem_free(content_length);
+		if (transfer_encoding) mem_free(transfer_encoding);
+		if (content_encoding) mem_free(content_encoding);
+	}
+#endif
+#ifdef PSP
+	{
+		unsigned char *encoding = parse_http_header(head, "Content-Encoding", NULL);
+		if (encoding && *encoding && strcasecmp(encoding, "identity")) {
+			psp_diag_log("HTTP", "unsupported content-encoding=%s url=%s", encoding, c->url);
+			mem_free(encoding);
+			mem_free(head);
+			setcstate(c, S_HTTP_ERROR);
+			abort_connection(c);
+			return;
+		}
+		if (encoding) mem_free(encoding);
+	}
+#endif
 	if (check_http_server_bugs(host, c->info, head)) {
 		mem_free(head);
 		setcstate(c, S_RESTART);
@@ -586,12 +664,6 @@ void http_got_header(struct connection *c, struct read_buffer *rb)
 		unsigned char *host = upcase(c->url[0]) != 'P' ? c->url : get_url_data(c->url);
 		set_cookie(NULL, host, cookie);
 		mem_free(cookie);
-	}
-	if (h == 100) {
-		mem_free(head);
-		state = S_PROC;
-		kill_buffer_data(rb, a);
-		goto again;
 	}
 	if (h < 200) {
 		mem_free(head);
@@ -657,11 +729,17 @@ void http_got_header(struct connection *c, struct read_buffer *rb)
 		int l = 0;
 		if (e->ssl_info) mem_free(e->ssl_info);
 		e->ssl_info = init_str();
+#ifdef PSP
+		add_to_str(&e->ssl_info, &l, (unsigned char *)wolfSSL_get_version(c->ssl));
+		add_to_str(&e->ssl_info, &l, " ");
+		add_to_str(&e->ssl_info, &l, (unsigned char *)wolfSSL_get_cipher(c->ssl));
+#else
 		add_num_to_str(&e->ssl_info, &l, SSL_get_cipher_bits(c->ssl, NULL));
 		add_to_str(&e->ssl_info, &l, "-bit ");
 		add_to_str(&e->ssl_info, &l, SSL_get_cipher_version(c->ssl));
 		add_to_str(&e->ssl_info, &l, " ");
 		add_to_str(&e->ssl_info, &l, (unsigned  char *)SSL_get_cipher_name(c->ssl));
+#endif
 	}
 #endif
 	if (e->redirect) mem_free(e->redirect), e->redirect = NULL;
@@ -777,5 +855,6 @@ void http_get_header(struct connection *c)
 	set_timeout(c);
 	if (!(rb = alloc_read_buffer(c))) return;
 	rb->close = 1;
+	/* Initial read: rb->sock is not populated until read_from_socket(). */
 	read_from_socket(c, c->sock1, rb, http_got_header);
 }
