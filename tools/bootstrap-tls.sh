@@ -9,7 +9,7 @@ ARCHIVE="$ROOT/third_party/sources/wolfssl-$VERSION.tar.gz"
 SRC="$ROOT/third_party/wolfssl-$VERSION"
 LIB="$ROOT/third_party/build/wolfssl/lib/libwolfssl.a"
 OPTS="$ROOT/third_party/build/wolfssl/include/wolfssl/options.h"
-SHA256=7256bfc89b183a75183806c7debfa203443873b0b4a562e1b80d68e01b45ac57
+SHA256=c43a29013d2f1a83e56a5f14030ae37215828753fe89d0ed34449eb50bf6445d
 
 # Reuse a completed build only when its PSP-specific options are present.
 if [ -f "$LIB" ] && [ -f "$OPTS" ] && \
@@ -33,7 +33,7 @@ if [ ! -f "$ARCHIVE" ]; then
     exit 1
 fi
 
-# Verify the exact upstream tag archive before extracting or compiling it.
+# Verify the curated, build-pruned archive before extracting or compiling it.
 if command -v sha256sum >/dev/null 2>&1; then
     ACTUAL=$(sha256sum "$ARCHIVE" | awk '{print $1}')
 elif command -v shasum >/dev/null 2>&1; then

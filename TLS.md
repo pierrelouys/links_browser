@@ -72,12 +72,21 @@ Install PSPDEV/PSPSDK and CMake, and ensure `psp-gcc`, `psp-g++`,
 `psp-config`, `cmake`, `make`, `tar`, and `sha256sum` (or `shasum`) are on
 `PATH`. Set `PSPDEV` to the PSPDEV toolchain root.
 
-The complete wolfSSL 5.9.4-stable **source release archive is included in this
-ZIP** at `third_party/sources/wolfssl-5.9.4-stable.tar.gz`. Its pinned
-SHA-256 is checked before extraction. `ca_bundle.h`, all Links2 sources,
-PSP-specific TLS glue, and the build scripts are also included. The build has
-no curl/wget fallback, Git clone, submodule, package manager, or network fetch;
-it fails locally if the bundled archive is absent or has the wrong checksum.
+A PSP-targeted, build-pruned wolfSSL 5.9.4-stable **source archive is included
+in this ZIP** at `third_party/sources/wolfssl-5.9.4-stable.tar.gz`. It retains
+the TLS/cryptographic source units selected by this project's CMake build,
+internal and public headers, CMake configuration, and the small files required
+by CMake's install step. Unused tests, documentation, IDE projects, examples,
+and source implementations for unrelated CPU/platform targets are excluded.
+
+The archive is derived from the upstream wolfSSL 5.9.4-stable release (upstream
+archive SHA-256: `7256bfc89b183a75183806c7debfa203443873b0b4a562e1b80d68e01b45ac57`).
+The included curated archive has its own pinned SHA-256, checked before
+extraction. It is intentionally not a complete, general-purpose wolfSSL source
+distribution. `ca_bundle.h`, all Links2 sources, PSP-specific TLS glue, and the
+build scripts are also included. The build has no curl/wget fallback, Git clone,
+submodule, package manager, or network fetch; it fails locally if the bundled
+archive is absent or has the wrong checksum.
 
 ```sh
 make clean
