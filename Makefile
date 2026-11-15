@@ -33,16 +33,17 @@ LINKS_OBJS = \
  regexp.o sched.o select.o session.o smb.o svgalib.o terminal.o tiff.o \
  types.o url.o view.o view_gr.o win32.o x.o xbm.o
 
-PSP_OBJS = psp_main.o psp.o psp_network.o psp_diag.o psp_tls.o psp_memory.o psp/pspgu.o \
+PSP_OBJS = psp_main.o psp.o psp_network.o psp_diag.o psp_tls.o psp_memory.o psp_oom.o psp/pspgu.o \
  psp/screen/Screen.o psp/vram/valloc.o psp/danzeff/danzeff.o
 
 OBJS = $(LINKS_OBJS) $(PSP_OBJS)
 
 # Keep the allocator probes as real malloc/realloc/free calls, matching the
 # supplied PSP RAM diagnostic's build settings.
-psp_memory.o: CFLAGS += -fno-builtin-malloc -fno-builtin-realloc -fno-builtin-free
+psp_memory.o psp_oom.o: CFLAGS += -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc -fno-builtin-free
 psp_memory.o psp_main.o session.o: psp_memory.h
-psp_diag.o psp_main.o psp_memory.o select.o: psp_diag.h
+psp_diag.o psp_main.o psp_memory.o psp_oom.o select.o psp/pspgu.o: psp_diag.h
+psp_oom.o psp_main.o select.o session.o: psp_oom.h
 
 # Static wolfSSL must precede the libraries it references. PSP system import
 # stubs are supplied by psp-gcc specs and build.mak; do not list them twice.

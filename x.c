@@ -1396,8 +1396,12 @@ static int x_get_filled_bitmap(struct bitmap *bmp, long color)
 
 		mem_free(pixmap);
 		p->type=X_TYPE_IMAGE;
+#ifdef PSP
+		bmp->data=psp_oom_malloc((size_t)bmp->skip*bmp->y, __FILE__, __LINE__);
+#else
 		bmp->data=malloc(bmp->skip*bmp->y);
 		if (!bmp->data)malloc_oom();
+#endif
 		image=XCreateImage(x_display,x_default_visual,x_depth,ZPixmap,0,0,bmp->x,bmp->y,x_bitmap_scanline_pad<<3,bmp->skip);
 		if (!image)internal("Cannot create image.\n");
 		image->data=bmp->data;
@@ -1434,7 +1438,11 @@ static int x_get_empty_bitmap(struct bitmap *bmp)
 	pad=x_bitmap_scanline_pad-((bmp->x*x_bitmap_bpp)%x_bitmap_scanline_pad);
 	if (pad==x_bitmap_scanline_pad)pad=0;
 	bmp->skip=bmp->x*x_bitmap_bpp+pad;
+#ifdef PSP
+	bmp->data=psp_oom_malloc((size_t)bmp->skip*bmp->y, __FILE__, __LINE__);
+#else
 	if (!(bmp->data=malloc(bmp->skip*bmp->y))) malloc_oom();
+#endif
 	/* on error bmp->data should point to NULL */
 	bmp->flags=0;
 	return 0;
@@ -1844,8 +1852,12 @@ void *x_prepare_strip(struct bitmap *bmp, int top, int lines)
 		case X_TYPE_PIXMAP:
 		image=XCreateImage(x_display,x_default_visual,x_depth,ZPixmap,0,0,bmp->x,lines,x_bitmap_scanline_pad<<3,bmp->skip);
 		if (!image)internal("x_prepare_strip: Cannot alloc image.\n");
+#ifdef PSP
+		image->data=psp_oom_malloc((size_t)bmp->skip*lines, __FILE__, __LINE__);
+#else
 		image->data=malloc(bmp->skip*lines);
 		if (!(image->data))malloc_oom();
+#endif
 		bmp->data=image;
 		return image->data;
 

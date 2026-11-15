@@ -2146,9 +2146,13 @@ void get_links_icon(unsigned char **data, int *width, int* height, int depth)
 	*width=b.x;
 	*height=b.y;
 	b.skip=b.x*(depth&7);
+#ifdef PSP
+	b.data=*data=psp_oom_malloc((size_t)b.skip*b.y, __FILE__, __LINE__);
+#else
 	if (!(b.data=*data=malloc(b.skip*b.y))) {
 		malloc_oom();
 	}
+#endif
 	tmp1=mem_alloc(6*b.y*b.x);
         apply_gamma_exponent_24_to_48(tmp1,links_icon,b.x*b.y,g,g,g);
 	dither(tmp1, &b);

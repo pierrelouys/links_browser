@@ -861,6 +861,72 @@ void type(struct cached_image *cimg, unsigned char *content_type)
 	cimg->last_length=0;
 }
 
+/* Return one bounded image-data chunk without defragmenting the complete
+ * cache entry. If the requested bytes cross cache fragments, copy only that
+ * chunk into a temporary buffer; otherwise point directly into the cache.
+ * available_end is the end offset of the contiguous prefix beginning at 0. */
+static int img_get_cache_chunk(struct cache_entry *ce, off_t start, int max_len,
+    unsigned char **data, unsigned char **allocated, off_t *available_end)
+{
+    struct fragment *frag;
+    off_t end = 0, frag_end, position;
+    int length, copied, amount;
+
+    *data = NULL;
+    *allocated = NULL;
+    *available_end = 0;
+
+    /* This is the range defrag_entry() made available, but finding it costs
+     * no full-image allocation or memcpy. */
+    for (frag = (struct fragment *)ce->frag.next;
+         (void *)frag != (void *)&ce->frag; frag = frag->next) {
+        frag_end = frag->offset + frag->length;
+        if (frag->offset > end) break;
+        if (frag_end > end) end = frag_end;
+    }
+    *available_end = end;
+    if (end <= start) return 0;
+
+    length = (end - start > (off_t)max_len) ? max_len : (int)(end - start);
+
+    /* Fast path: the entire chunk is in one cache fragment. */
+    for (frag = (struct fragment *)ce->frag.next;
+         (void *)frag != (void *)&ce->frag; frag = frag->next) {
+        frag_end = frag->offset + frag->length;
+        if (frag_end <= start) continue;
+        if (frag->offset > start) return 0;
+        if (frag_end - start >= (off_t)length) {
+            *data = frag->data + (start - frag->offset);
+            return length;
+        }
+        break;
+    }
+
+    /* Slow path: join only this bounded chunk across adjacent fragments. */
+    *allocated = mem_alloc(length);
+    copied = 0;
+    position = start;
+    for (frag = (struct fragment *)ce->frag.next;
+         (void *)frag != (void *)&ce->frag && copied < length;
+         frag = frag->next) {
+        frag_end = frag->offset + frag->length;
+        if (frag_end <= position) continue;
+        if (frag->offset > position) break;
+        amount = (frag_end - position > (off_t)(length - copied)) ?
+            length - copied : (int)(frag_end - position);
+        memcpy(*allocated + copied, frag->data + (position - frag->offset), amount);
+        copied += amount;
+        position += amount;
+    }
+    if (copied != length) {
+        mem_free(*allocated);
+        *allocated = NULL;
+        return 0;
+    }
+    *data = *allocated;
+    return length;
+}
+
 /* Doesn't print anything. Downloads more data if available.
  * Sets up cimg->reparse and cimg->xww and cimg->yww accordingly to
  * the state of the decoder. When changing xww and yww also changes xw and yw
@@ -871,8 +937,9 @@ void type(struct cached_image *cimg, unsigned char *content_type)
  */
 int img_process_download(struct g_object_image *goi, struct f_data_c *fdatac)
 {
-	unsigned char *data, *ctype;
+	unsigned char *data, *ctype, *chunk_allocated;
 	int length;
+	off_t available_end;
 	struct cached_image *cimg = goi->cimg;
 	int chopped=0;
 
@@ -911,28 +978,15 @@ int img_process_download(struct g_object_image *goi, struct f_data_c *fdatac)
 		if (goi->af->rq->state==O_LOADING
 			||goi->af->rq->state==O_OK
 			||goi->af->rq->state==O_INCOMPLETE){
-			/* Cache is valid */
-			defrag_entry(goi->af->rq->ce);
-			/* Now it is defragmented and we can suck on the resulting
-			 * single fragment
-			 */
-		
+			/* Cache is valid. Get just the next decoder-sized chunk; avoid
+			 * copying/defragmenting the complete downloaded image. */
 		}else goto end;
-		if ((goi->af->rq->ce->frag.next)==&(goi->af->rq->ce->frag)) goto end;
-			/* No fragments */
-		data=(*(struct fragment *)(goi->af->rq->ce->frag.next)).data;
-		length=(*(struct fragment *)(goi->af->rq->ce->frag.next)).length;
-		if (length<=cimg->last_length) goto end; /* No new data */
-
-		data+=cimg->last_length;
-		length-=cimg->last_length;
-		if (length>RESTART_SIZE){
-			length=RESTART_SIZE;
-			chopped=1;
-			if (fdatac) {
-				refresh_image(fdatac,(struct g_object *)goi,1);
-			}
-		}
+		length = img_get_cache_chunk(goi->af->rq->ce, cimg->last_length,
+			RESTART_SIZE, &data, &chunk_allocated, &available_end);
+		if (!length) goto end; /* No new contiguous data */
+		chopped = (available_end - cimg->last_length > length);
+		if (chopped && fdatac)
+			refresh_image(fdatac,(struct g_object *)goi,1);
 		/* Decoder has been already started */
 		switch(cimg->image_type){
 		case IM_PNG:
@@ -961,6 +1015,7 @@ int img_process_download(struct g_object_image *goi, struct f_data_c *fdatac)
 img_process_download.\n");
 #endif /* #ifdef DEBUG */
 		}
+		if (chunk_allocated) mem_free(chunk_allocated);
 		cimg->last_length+=length;
 	}
 	end:
@@ -1225,7 +1280,6 @@ struct g_object_image *insert_image(struct g_part *p, struct image_description *
 {
 	struct g_object_image *image;
 	struct cached_image *cimg;
-	int retval;
 
 	image=mem_calloc(sizeof(struct g_object_image));
 	global_goi=image;
@@ -1285,9 +1339,12 @@ struct g_object_image *insert_image(struct g_part *p, struct image_description *
 	find_or_make_cached_image(image, im->url, d_opt->image_scale);
 	cimg=global_cimg;
 
-next_chunk:
-	retval=img_process_download(image,NULL);
-	if (retval&&!(cimg->state&4)) goto next_chunk;
+	/* Do not drain an entire downloaded image inside HTML formatting.
+	 * img_process_download() deliberately limits each call to RESTART_SIZE;
+	 * the old loop defeated that limit and could keep fd_loaded()/object_timer()
+	 * on the browser event loop for hundreds of milliseconds or seconds.
+	 * img_draw_image() continues the remaining chunks through image_refresh. */
+	(void)img_process_download(image, NULL);
 	image->xw=image->cimg->xww;
 	image->yw=image->cimg->yww;
 	if (cimg->state==0||cimg->state==8||(!image->af->rq->ce && image->af->unknown_image_size)) if (image->af->need_reparse != -1) image->af->need_reparse = 1;

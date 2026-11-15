@@ -7,6 +7,7 @@
 #ifdef PSP
 #include "psp_diag.h"
 #include "psp_memory.h"
+#include "psp_oom.h"
 #endif
 
 struct list_head downloads = {&downloads, &downloads};
@@ -1347,7 +1348,21 @@ void image_timer(struct f_data_c *fd)
 	}
 	foreach (ir, new) {
 		/*fprintf(stderr, "DRAW: %p\n", ir->img);*/
+#ifdef PSP
+		unsigned long image_draw_started_us = psp_diag_time_us();
+#endif
 		draw_one_object(fd, ir->img);
+#ifdef PSP
+		{
+			unsigned long image_draw_elapsed_us = psp_diag_time_us() - image_draw_started_us;
+			if (image_draw_elapsed_us >= 10000UL)
+				psp_diag_log("IMAGE_REFRESH_OBJECT_SLOW",
+					"duration_us=%lu object=%p draw=%p rect=%d,%d,%d,%d",
+					image_draw_elapsed_us, ir->img, ir->img ? ir->img->draw : NULL,
+					ir->img ? ir->img->x : 0, ir->img ? ir->img->y : 0,
+					ir->img ? ir->img->xw : 0, ir->img ? ir->img->yw : 0);
+		}
+#endif
 	}
 	free_list(new);
 	if (fd->image_timer == -1 && !list_empty(fd->f_data->image_refresh)) fd->image_timer = install_timer(G_IMG_REFRESH, (void (*)(void *))image_timer, fd);
@@ -1490,8 +1505,34 @@ static int __frame_and_all_subframes_loaded(struct f_data_c *fd)
 	return loaded;
 }
 
+
+#ifdef PSP
+static void psp_log_fd_phase(const char *phase, unsigned long started,
+		struct object_request *rq, struct f_data_c *fd)
+{
+	unsigned long elapsed = psp_diag_time_us() - started;
+	if (elapsed >= 10000UL)
+		psp_diag_log("PAGE_PHASE_SLOW",
+			"phase=%s duration_us=%lu request=%lu parsed_done=%d done=%d url=%.200s",
+			phase, elapsed, (unsigned long)(rq ? rq->count : 0),
+			fd ? fd->parsed_done : -1, fd ? fd->done : -1,
+			(rq && rq->url) ? rq->url : (unsigned char *)"");
+}
+#define PSP_FD_PHASE_START() psp_diag_time_us()
+#define PSP_FD_PHASE_END(name, started, rq, fd) psp_log_fd_phase(name, started, rq, fd)
+#else
+#define PSP_FD_PHASE_START() 0UL
+#define PSP_FD_PHASE_END(name, started, rq, fd) ((void)0)
+#endif
+
 void fd_loaded(struct object_request *rq, struct f_data_c *fd)
 {
+	unsigned long phase_started_us;
+#ifdef PSP
+	psp_oom_note_request(fd ? fd->ses : NULL,
+		(rq && rq->url) ? rq->url : NULL,
+		(unsigned long)(rq ? rq->count : 0));
+#endif
 	if (fd->done) {
 		if (f_is_finished(fd->f_data)) goto priint;
 		else fd->done = 0, fd->parsed_done = 1;
@@ -1502,18 +1543,24 @@ void fd_loaded(struct object_request *rq, struct f_data_c *fd)
 	}
 	if (fd->rq->state < 0 && (f_is_finished(fd->f_data) || !fd->f_data)) {
 		if (!fd->parsed_done) {
+			phase_started_us = PSP_FD_PHASE_START();
 			html_interpret(fd);
+			PSP_FD_PHASE_END("html_interpret", phase_started_us, rq, fd);
 			if (fd->went_to_position) {
 				if (!fd->goto_position) fd->goto_position = fd->went_to_position, fd->went_to_position = NULL;
 				else mem_free(fd->went_to_position), fd->went_to_position = NULL;
 			}
 		}
+		phase_started_us = PSP_FD_PHASE_START();
 		draw_fd(fd);
+		PSP_FD_PHASE_END("draw_fd", phase_started_us, rq, fd);
 		/* it may happen that html_interpret requests load of additional file */
 		if (!f_is_finished(fd->f_data)) goto more_data;
 		fn:
 		if (fd->f_data->are_there_scripts) {
+			phase_started_us = PSP_FD_PHASE_START();
 			jsint_scan_script_tags(fd);
+			PSP_FD_PHASE_END("jsint_scan_script_tags", phase_started_us, rq, fd);
 			if (!f_is_finished(fd->f_data)) goto more_data;
 		}
 		fd->done = 1;
@@ -1523,13 +1570,17 @@ void fd_loaded(struct object_request *rq, struct f_data_c *fd)
 			fd->refresh_timer = install_timer(fd->f_data->refresh_seconds * 1000, (void (*)(void *))refresh_timer, fd);
 		}
 #ifdef JS
+		phase_started_us = PSP_FD_PHASE_START();
 		jsint_run_queue(fd);
+		PSP_FD_PHASE_END("jsint_run_queue", phase_started_us, rq, fd);
 #endif
 	} else more_data: if (get_time() >= fd->next_update) {
 		ttime t;
 		int first = !fd->f_data;
 		if (!fd->parsed_done) {
+			phase_started_us = PSP_FD_PHASE_START();
 			html_interpret(fd);
+			PSP_FD_PHASE_END("html_interpret", phase_started_us, rq, fd);
 			if (fd->rq->state < 0 && !f_need_reparse(fd->f_data)) {
 				if (fd->went_to_position) {
 					if (!fd->goto_position) fd->goto_position = fd->went_to_position, fd->went_to_position = NULL;
@@ -1538,7 +1589,9 @@ void fd_loaded(struct object_request *rq, struct f_data_c *fd)
 				fd->parsed_done = 1;
 			}
 		}
+		phase_started_us = PSP_FD_PHASE_START();
 		draw_fd(fd);
+		PSP_FD_PHASE_END("draw_fd", phase_started_us, rq, fd);
 		if (fd->rq->state < 0 && f_is_finished(fd->f_data)) goto fn;
 		t = fd->f_data ? ((fd->parsed_done ? 0 : fd->f_data->time_to_get * DISPLAY_TIME) + fd->f_data->time_to_draw * IMG_DISPLAY_TIME) : 0;
 		if (t < DISPLAY_TIME_MIN) t = DISPLAY_TIME_MIN;
@@ -2047,7 +2100,17 @@ void ses_finished_1st_state(struct object_request *rq, struct session *ses)
 		case O_INCOMPLETE:
 		case O_OK:
 			if (!ses->goto_position && rq->goto_position) ses->goto_position = stracpy(rq->goto_position);
-			ses->wtd(ses);
+			{
+#ifdef PSP
+				unsigned long wtd_started_us = psp_diag_time_us();
+#endif
+				ses->wtd(ses);
+#ifdef PSP
+				if (psp_diag_time_us() - wtd_started_us >= 10000UL)
+					psp_diag_log("SESSION_WTD_SLOW", "duration_us=%lu request=%lu state=%d",
+						psp_diag_time_us() - wtd_started_us, (unsigned long)rq->count, rq->state);
+#endif
+			}
 			break;
 	}
 }

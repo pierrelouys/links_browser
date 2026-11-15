@@ -6,6 +6,7 @@
 #include "psp.h"
 #include "psp_diag.h"
 #include "psp_memory.h"
+#include "psp_oom.h"
 #ifdef HAVE_SSL
 #include "psp_tls.h"
 #endif
@@ -39,7 +40,7 @@ int main(int argc, char *argv[])
     /* Keep the PSP debug screen available for the startup/network progress
      * messages.  Structured diagnostics still go to links2.log directly. */
     pspDebugScreenPrintf("Links2 PSP\nInitializing TLS and network...\n");
-    psp_diag_log("BOOT", "build=2026-11-14-m4 entry argc=%d", argc);
+    psp_diag_log("BOOT", "build=2026-11-15-network-recovery-r2 entry argc=%d", argc);
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 
@@ -61,6 +62,7 @@ int main(int argc, char *argv[])
         sceKernelTotalFreeMemSize(), sceKernelMaxFreeMemSize());
     psp_memory_init();
     psp_memory_status_poll_init();
+    psp_oom_init();
     pspDebugScreenPrintf("Starting browser...\n");
     /* Keep startup status visible, then protect the GU-rendered page from
      * stray legacy printf/fprintf diagnostics during normal browsing. */
@@ -73,6 +75,7 @@ int main(int argc, char *argv[])
 
     /* DNS workers must finish before the PSP network modules are unloaded. */
     psp_memory_shutdown();
+    psp_oom_shutdown();
     psp_diag_log("THREAD", "main waiting for background workers before shutdown");
     psp_reap_all_background_threads();
     psp_diag_log("NET_INIT", "network shutdown begin");

@@ -352,12 +352,19 @@ void sort_queue(void)
 
 void interrupt_connection(struct connection *c)
 {
+#if defined(PSP) && defined(HAVE_SSL)
+	/* An active handshake owns its SSL object/socket until its poll callback
+	 * reaps the worker. Other SSL frees are deferred while wolfSSL is busy. */
+	psp_ssl_handshake_cancel(c);
+	psp_ssl_connection_free(c);
+#else
 #ifdef HAVE_SSL
 	if (c->ssl == (void *)-1) c->ssl = 0;
 	if(c->ssl) {
 		SSL_free(c->ssl);
 		c->ssl=NULL;
 	}
+#endif
 #endif
 	close_socket(&c->sock1);
 	free_connection_data(c);
@@ -632,6 +639,9 @@ int load_url(unsigned char *url, unsigned char * prev_url, struct status *stat, 
 		return 0;
 	}
 	c = mem_calloc(sizeof(struct connection));
+#if defined(PSP) && defined(HAVE_SSL)
+	c->psp_tls_retry_timer = -1;
+#endif
 	c->count = connection_count++;
 	c->url = u;
 	c->prev_url = stracpy(prev_url);

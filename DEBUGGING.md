@@ -16,8 +16,9 @@ makes the actual launch directory observable rather than assuming a fixed
 installation layout.
 
 The file is truncated at each launch and records one run. One PSP I/O handle is
-kept open and reused; logging creates no worker thread or semaphore. Records
-are written as the relevant operations occur.
+kept open and reused; logging creates no worker thread. A kernel semaphore
+serializes complete records from the main and GU-renderer threads. Records are
+written as the relevant operations occur.
 
 ## Exact issue being investigated
 
@@ -114,3 +115,117 @@ retained` and `[SELECT] ready count mismatch` in `links2.log`.
 The log file is now named `links2.log` and is created in the launch working
 directory (normally beside `EBOOT.PBP`). Routine stdio output goes there too;
 critical triangle-to-continue dialogs remain visible on the PSP screen.
+
+## Cursor / analog-stick stall trace (2026-11-15)
+
+This diagnostic pass adds observation only. It does not change the stick scale,
+input timer interval, cursor bounds, event dispatch, or renderer scheduling.
+The controller is sampled by the Links `pspInputThread()` timer callback in the
+main select/event-loop thread; it is not polled by the GU render thread. The
+callback names below are captured at timer, fd-handler, and bottom-half
+registration sites, so the logs can correlate a missed sample with the last
+browser callback that occupied the event loop.
+
+### Input-to-cursor records
+
+- `[INPUT_START]`: confirms `pspInputThread()` as the controller-sampling
+  callback, its 10 ms timer rearm, 1 ms yield, analog centre and speed factor.
+- `[INPUT_AXIS_START]` / `[INPUT_AXIS_RELEASE]`: transition into or out of a
+  non-centred analog-stick reading (`Lx` or `Ly` differs from 128).
+- `[INPUT_SAMPLE]`: at most once per 50 ms while the stick is off centre.
+  Includes raw axes, axis change since the previous report, raw offset from
+  centre, the integer-scaled `(dx,dy)`, configured speed factor, buttons,
+  L-trigger state, cursor coordinates, and callback-context snapshot.
+- `[INPUT_BUTTON]`: controller latch make/break/press masks and prior button
+  mask. `[INPUT_READ_ERROR]` records negative controller API results.
+- `[INPUT_NO_CURSOR_MOVE]`: the stick is off centre, the cursor is not in
+  viewport-pan or Danzeff mode, and the cursor coordinates did not change
+  after dispatch. It reports raw axes, calculated delta, before/after cursor
+  coordinates, repeat count, duration of the no-movement run, device/handler
+  availability, and the active/recent callback context. The `reason` field
+  distinguishes `scaled_delta_zero`, `cursor_at_boundary`,
+  `missing_device_or_handler`, and a coordinate-unchanged dispatch that needs
+  inspection.
+- `[INPUT_CURSOR_SUPPRESSED]`: the stick is off centre but pointer dispatch is
+  routed elsewhere: `mode=viewport_pan` means the L-trigger is routing the
+  stick to viewport offsets; `mode=danzeff` means the on-screen keyboard owns
+  the input. This is separate from a failed cursor dispatch.
+- `[INPUT_VIEWPORT_PAN]`: actual viewport offset movement while the L-trigger
+  is held.
+
+### Cursor application and active function
+
+- `[CURSOR_APPLY_BEGIN]` / `[CURSOR_APPLY_END]`: raw delta, cursor coordinates
+  before and after clamping, virtual-screen bounds, event flags, active device
+  and mouse-handler availability, whether the cursor moved, mouse-handler
+  runtime, redraw runtime, total runtime, dirty state and callback context.
+  These records are throttled to one pair per 50 ms while non-zero movement is
+  being applied.
+- `[CURSOR_HANDLER_SKIP]`: cursor coordinates changed or were evaluated but
+  there was no current device or mouse handler to receive the event.
+- `[CURSOR_SET]`: other direct cursor coordinate assignments through
+  `pspSetMouse()`.
+- `[CALLBACK_SLOW]`: a timer, fd read/write/error callback, bottom half, mouse
+  handler, or terminal redraw taking at least 4 ms. Each record names the
+  callback kind and function and includes its registered detail string and
+  measured duration. `[INPUT_CALLBACK_SLOW]` separately records the
+  `pspInputThread()` body taking at least 4 ms; the enclosing timer callback
+  record includes its explicit 1 ms yield and timer rearm.
+- `[INPUT_GAP]`: more than 20 ms between successive controller timer callbacks.
+  The context snapshot contains the active callback and most recently
+  completed callback, including its measured duration. Any callback taking at
+  least 4 ms also has its own `[CALLBACK_SLOW]` record with the full registered
+  detail string, plus time spent waiting for the log semaphore and inside
+  `sceIoWrite()`. The context snapshot also carries those two logger timings
+  for the most recently completed callback. This is intended to expose the
+  function that delayed the next sample and quantify logger overhead rather
+  than assuming it.
+- `[SELECT_GAP]` records a select-loop timer-check gap of at least 20 ms;
+  `[SELECT_WAIT]` records `loop_select()` waits of at least 20 ms.
+
+### Renderer correlation
+
+- `[GU_FRAME_GAP]`: at least 50 ms between dirty-frame render starts; includes
+  the GU thread UID.
+- `[GU_FRAME_SLOW]`: a dirty frame taking at least 30 ms, including the vblank
+  wait and buffer swap; includes the GU thread UID.
+
+Sampling and cursor records are rate-limited to 20 reports per second per
+continuous condition; slow callbacks and gaps are logged when they cross their
+thresholds. `CALLBACK_SLOW` distinguishes callback runtime from diagnostic
+logging semaphore wait and file-write time, so a slow callback is not
+attributed to file output without measurements. Timestamps use `sceKernelGetSystemTimeLow()` microseconds and wrap
+with the PSP clock counter. The structured output remains in `links2.log` in
+the launch working directory.
+
+### Reproduction and evidence to return
+
+Open the page that normally causes the pause, then hold the analog stick away
+from centre during the pause for at least a few controller samples. Release
+and repeat once with the L-trigger not held, if possible. Return the complete
+`links2.log` from that run. The key sequence to compare is:
+
+`INPUT_SAMPLE` → `INPUT_NO_CURSOR_MOVE` or `INPUT_CURSOR_SUPPRESSED` →
+`CURSOR_APPLY_BEGIN` / `CURSOR_APPLY_END` → `INPUT_GAP` / `CALLBACK_SLOW` /
+`SELECT_GAP` → `GU_FRAME_GAP` / `GU_FRAME_SLOW`.
+
+A log captured on the affected page is required to identify the actual culprit;
+source inspection alone cannot establish which callback is stalling on the
+user's device.
+
+
+### Follow-up page-load callback detail
+
+The next diagnostic build adds these records for residual page-load stalls:
+
+- `[OBJECT_UPCALL_SLOW]`: duration of the callback invoked by `object_timer`,
+  request ID, callback family (`fd_loaded`, `ses_finished_1st_state`, or
+  `other`), request state, received byte count, and a bounded URL.
+- `[PAGE_PHASE_SLOW]`: slow `html_interpret` or `draw_fd` phases inside
+  `fd_loaded`, plus script tag scanning and script queue execution when enabled.
+- `[SESSION_WTD_SLOW]`: time spent in the session's `wtd` transition callback.
+- `[IMAGE_REFRESH_OBJECT_SLOW]`: time spent drawing one image-refresh object,
+  including object bounds and draw callback address.
+- `[CURSOR_ANALOG_DRAG_DISPATCH]`: confirms that a held-button analog drag
+  sample is delivered to the browser mouse handler. Passive `B_MOVE` continues
+  to be skipped and is logged as `[CURSOR_ANALOG_MOVE_SKIPPED]`.

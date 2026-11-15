@@ -5,6 +5,9 @@
  */
 
 #include "links.h"
+#ifdef PSP
+#include "psp_diag.h"
+#endif
 
 void objreq_end(struct status *, struct object_request *);
 void object_timer(struct object_request *);
@@ -12,6 +15,7 @@ void auth_fn(struct dialog_data *);
 int auth_cancel(struct dialog_data *, struct dialog_item_data *);
 int auth_ok(struct dialog_data *, struct dialog_item_data *);
 int auth_window(struct object_request *, unsigned char *);
+void ses_finished_1st_state(struct object_request *, struct session *);
 
 
 
@@ -273,6 +277,46 @@ void objreq_end(struct status *stat, struct object_request *rq)
 	rq->timer = install_timer(0, (void (*)(void *))object_timer, rq);
 }
 
+
+#ifdef PSP
+static const char *object_upcall_name(struct object_request *rq)
+{
+	if (rq->upcall == (void (*)(struct object_request *, void *))fd_loaded)
+		return "fd_loaded";
+	if (rq->upcall == (void (*)(struct object_request *, void *))ses_finished_1st_state)
+		return "ses_finished_1st_state";
+	return "other";
+}
+
+static void object_call_upcall(struct object_request *rq)
+{
+	unsigned long started = psp_diag_time_us();
+	unsigned long request_id = (unsigned long)rq->count;
+	unsigned long bytes = (unsigned long)(rq->ce ? rq->ce->length : 0);
+	int request_state = rq->state;
+	int status_state = rq->stat.state;
+	const char *name = object_upcall_name(rq);
+	char url[201];
+	if (rq->url) {
+		strncpy(url, (char *)rq->url, sizeof(url) - 1);
+		url[sizeof(url) - 1] = 0;
+	} else url[0] = 0;
+	rq->upcall(rq, rq->data);
+	{
+		unsigned long elapsed = psp_diag_time_us() - started;
+		if (elapsed >= 10000UL)
+			psp_diag_log("OBJECT_UPCALL_SLOW",
+				"request=%lu callback=%s duration_us=%lu rq_state=%d stat_state=%d bytes=%lu url=%s",
+				request_id, name, elapsed, request_state, status_state, bytes, url);
+	}
+}
+#else
+static void object_call_upcall(struct object_request *rq)
+{
+	rq->upcall(rq, rq->data);
+}
+#endif
+
 void object_timer(struct object_request *rq)
 {
 	int last = rq->last_bytes;
@@ -288,14 +332,14 @@ void object_timer(struct object_request *rq)
 		if (rq->stat.state >= 0)
 			rq->timer = install_timer(STAT_UPDATE_MAX, (void (*)(void *))object_timer, rq);
 		rq->last_update = rq->z;
-		if (rq->upcall) rq->upcall(rq, rq->data);
+		if (rq->upcall) object_call_upcall(rq);
 	} else {
 		ttime ct = get_time();
 		ttime t = ct - rq->last_update;
 		rq->timer = install_timer(STAT_UPDATE_MIN, (void (*)(void *))object_timer, rq);
 		if (t >= STAT_UPDATE_MAX || (t >= STAT_UPDATE_MIN && rq->ce && rq->last_bytes > last)) {
 			rq->last_update = ct;
-			if (rq->upcall) rq->upcall(rq, rq->data);
+			if (rq->upcall) object_call_upcall(rq);
 		}
 	}
 }

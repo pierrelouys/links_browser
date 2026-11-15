@@ -26,23 +26,133 @@ static volatile int diag_ready;
 static SceUID diag_fd = -1;
 static SceUID diag_sema = -1;
 
+#define DIAG_CONTEXT_DEPTH 8
+#define DIAG_CONTEXT_TEXT 112
+typedef struct diag_context_frame {
+    int valid;
+    char kind[20];
+    char name[DIAG_CONTEXT_TEXT];
+    char detail[DIAG_CONTEXT_TEXT];
+    unsigned long started_us;
+    unsigned long elapsed_us;
+    unsigned long lock_wait_total_at_start_us;
+    unsigned long write_total_at_start_us;
+    unsigned long lock_wait_us;
+    unsigned long write_us;
+} diag_context_frame;
+
+static diag_context_frame diag_context_current;
+static diag_context_frame diag_context_stack[DIAG_CONTEXT_DEPTH];
+static diag_context_frame diag_context_completed[2];
+static unsigned int diag_context_depth;
+static unsigned int diag_context_overflow_depth;
+static volatile unsigned long diag_lock_wait_total_us;
+static volatile unsigned long diag_write_total_us;
+
+static void diag_copy_text(char *dest, unsigned int capacity, const char *src)
+{
+    if (!capacity) return;
+    if (!src) src = "?";
+    snprintf(dest, capacity, "%s", src);
+}
+
+unsigned long psp_diag_time_us(void)
+{
+    return (unsigned long)sceKernelGetSystemTimeLow();
+}
+
+void psp_diag_context_begin(const char *kind, const char *name, const char *detail)
+{
+    if (diag_context_overflow_depth || diag_context_depth >= DIAG_CONTEXT_DEPTH) {
+        diag_context_overflow_depth++;
+        return;
+    }
+    diag_context_stack[diag_context_depth++] = diag_context_current;
+    diag_context_current.valid = 1;
+    diag_copy_text(diag_context_current.kind, sizeof(diag_context_current.kind), kind);
+    diag_copy_text(diag_context_current.name, sizeof(diag_context_current.name), name);
+    diag_copy_text(diag_context_current.detail, sizeof(diag_context_current.detail), detail);
+    diag_context_current.started_us = psp_diag_time_us();
+    diag_context_current.elapsed_us = 0;
+    diag_context_current.lock_wait_total_at_start_us = diag_lock_wait_total_us;
+    diag_context_current.write_total_at_start_us = diag_write_total_us;
+    diag_context_current.lock_wait_us = 0;
+    diag_context_current.write_us = 0;
+}
+
+void psp_diag_context_end(void)
+{
+    unsigned long ended_us;
+    unsigned long elapsed_us;
+
+    if (diag_context_overflow_depth) {
+        diag_context_overflow_depth--;
+        return;
+    }
+    if (diag_context_current.valid) {
+        ended_us = psp_diag_time_us();
+        elapsed_us = ended_us - diag_context_current.started_us;
+        diag_context_completed[1] = diag_context_completed[0];
+        diag_context_completed[0] = diag_context_current;
+        diag_context_completed[0].elapsed_us = elapsed_us;
+        diag_context_completed[0].lock_wait_us = diag_lock_wait_total_us -
+            diag_context_current.lock_wait_total_at_start_us;
+        diag_context_completed[0].write_us = diag_write_total_us -
+            diag_context_current.write_total_at_start_us;
+        if (elapsed_us >= 4000UL) {
+            psp_diag_log("CALLBACK_SLOW",
+                "thread=%d kind=%s function=%s detail=%s duration_us=%lu log_lock_wait_us=%lu log_write_us=%lu",
+                (int)sceKernelGetThreadId(), diag_context_current.kind,
+                diag_context_current.name, diag_context_current.detail, elapsed_us,
+                diag_context_completed[0].lock_wait_us,
+                diag_context_completed[0].write_us);
+        }
+    }
+
+    if (diag_context_depth)
+        diag_context_current = diag_context_stack[--diag_context_depth];
+    else
+        memset(&diag_context_current, 0, sizeof(diag_context_current));
+}
+
+void psp_diag_context_get(char *buffer, unsigned int capacity)
+{
+    const char *active_kind = diag_context_current.valid ? diag_context_current.kind : "none";
+    const char *active_name = diag_context_current.valid ? diag_context_current.name : "none";
+    const char *last_kind = diag_context_completed[0].valid ? diag_context_completed[0].kind : "none";
+    const char *last_name = diag_context_completed[0].valid ? diag_context_completed[0].name : "none";
+
+    if (!buffer || !capacity) return;
+    snprintf(buffer, capacity,
+        "active=%s:%s last=%s:%s(%luus,log_wait=%luus,log_write=%luus)",
+        active_kind, active_name, last_kind, last_name,
+        diag_context_completed[0].elapsed_us,
+        diag_context_completed[0].lock_wait_us,
+        diag_context_completed[0].write_us);
+}
+
 static void diag_write_line(const char *line, int length)
 {
     int written;
     int total = 0;
     int locked = 0;
+    unsigned long lock_started_us = psp_diag_time_us();
+    unsigned long write_started_us = 0;
 
     if (!line || length <= 0) return;
     if (diag_sema >= 0) {
         if (sceKernelWaitSema(diag_sema, 1, NULL) < 0) return;
         locked = 1;
+        diag_lock_wait_total_us += psp_diag_time_us() - lock_started_us;
     }
     if (!diag_ready || diag_fd < 0) goto done;
+    write_started_us = psp_diag_time_us();
     while (total < length) {
         written = sceIoWrite(diag_fd, line + total, length - total);
         if (written <= 0) break;
         total += written;
     }
+    diag_write_total_us += psp_diag_time_us() - write_started_us;
 
 done:
     if (locked) sceKernelSignalSema(diag_sema, 1);

@@ -130,24 +130,64 @@ int get_pasv_socket(struct connection *c, int cc, int *sock, unsigned char *port
 
 #ifdef HAVE_SSL
 #ifdef PSP
-/* wolfSSL's callbacks are driven by Links' existing fd event loop.  Do not
- * retry a failed TLS handshake by silently falling back to plaintext. */
-static void psp_ssl_handshake_step(struct connection *c);
+/* wolfSSL's I/O callbacks use nonblocking sockets, but a complete TLS
+ * handshake can still spend hundreds of milliseconds in certificate and
+ * public-key processing on the PSP CPU. Run one complete handshake on a
+ * lower-priority worker and return its result to Links' event loop by timer.
+ * Only one handshake runs at once; the worker never touches fd handlers or
+ * browser data structures. */
+#include <pspkernel.h>
 
-static void psp_ssl_handshake_step(struct connection *c)
+struct psp_tls_handshake_job {
+    struct connection *connection;
+    SSL *ssl;
+    int fd;
+    int result;
+    int error;
+    volatile int done;
+    int cancelled;
+    int close_socket;
+    SceUID thread;
+    int timer_id;
+    unsigned long started_us;
+};
+
+struct psp_tls_deferred_free {
+    SSL *ssl;
+    struct psp_tls_deferred_free *next;
+};
+
+static struct psp_tls_handshake_job *psp_tls_worker_active;
+static struct psp_tls_deferred_free *psp_tls_deferred_frees;
+static void psp_ssl_handshake_step(struct connection *c);
+static void psp_ssl_begin(struct connection *c);
+static void psp_ssl_begin_retry(void *data);
+
+static int psp_tls_handshake_worker(SceSize args, void *argp)
 {
-    struct conn_info *b = (struct conn_info *)c->buffer;
-    int fd, result, error;
-    if (!b || !b->sock || !c->ssl || c->ssl == (SSL *)-1) {
-        psp_diag_log("TLS_HANDSHAKE", "invalid handshake state c=%p ssl=%p buffer=%p",
-            c, c ? c->ssl : NULL, c ? c->buffer : NULL);
-        setcstate(c, S_SSL_ERROR);
-        abort_connection(c);
-        return;
+    struct psp_tls_handshake_job *job = NULL;
+    (void)args;
+    if (argp) memcpy(&job, argp, sizeof(job));
+    if (!job) return 0;
+    if (!job->ssl) {
+        job->result = -1;
+        job->error = -1;
+        job->done = 1;
+        return 0;
     }
-    fd = *b->sock;
-    set_handlers(fd, NULL, NULL, NULL, NULL);
-    result = wolfSSL_connect(c->ssl);
+    /* The worker uses only job-owned SSL/fd state. Cancellation can therefore
+     * detach the browser connection without leaving a worker-side c pointer. */
+    job->result = wolfSSL_connect(job->ssl);
+    job->error = job->result == WOLFSSL_SUCCESS ? 0 :
+        wolfSSL_get_error(job->ssl, job->result);
+    /* The main thread polls done before consuming result/error. */
+    job->done = 1;
+    return 0;
+}
+
+static void psp_ssl_handshake_result(struct connection *c,
+    struct conn_info *b, int fd, int result, int error)
+{
     if (result == WOLFSSL_SUCCESS) {
         psp_diag_log("TLS_HANDSHAKE", "success host=%s version=%s cipher=%s fd=%d",
             c->url, wolfSSL_get_version(c->ssl), wolfSSL_get_cipher(c->ssl), fd);
@@ -168,20 +208,15 @@ static void psp_ssl_handshake_step(struct connection *c)
         mem_free(b);
         return;
     }
-    error = wolfSSL_get_error(c->ssl, result);
     if (error == WOLFSSL_ERROR_WANT_READ) {
         psp_diag_log("TLS_HANDSHAKE", "pending WANT_READ fd=%d wolfssl_error=%d", fd, error);
         setcstate(c, S_SSL_NEG);
-        /* Only read readiness drives a WANT_READ handshake retry. Socket
-         * errors are surfaced by the actual recv() call inside wolfSSL. */
         set_handlers(fd, (void (*)(void *))psp_ssl_handshake_step, NULL, NULL, c);
         return;
     }
     if (error == WOLFSSL_ERROR_WANT_WRITE) {
         psp_diag_log("TLS_HANDSHAKE", "pending WANT_WRITE fd=%d wolfssl_error=%d", fd, error);
         setcstate(c, S_SSL_NEG);
-        /* Do not arm exceptfds: PPSSPP can report it spuriously alongside
-         * readable data, and SO_ERROR=0 is not a TLS failure. */
         set_handlers(fd, NULL, (void (*)(void *))psp_ssl_handshake_step, NULL, c);
         return;
     }
@@ -189,6 +224,205 @@ static void psp_ssl_handshake_step(struct connection *c)
         c->url, fd, result, error);
     setcstate(c, S_SSL_ERROR);
     abort_connection(c);
+}
+
+static void psp_tls_drain_deferred_frees(void)
+{
+    struct psp_tls_deferred_free *item;
+    if (psp_tls_worker_active) return;
+    while (psp_tls_deferred_frees) {
+        item = psp_tls_deferred_frees;
+        psp_tls_deferred_frees = item->next;
+        SSL_free(item->ssl);
+        mem_free(item);
+    }
+}
+
+/* Release a connection's SSL object without ever entering SINGLE_THREADED
+ * wolfSSL concurrently with the handshake worker. Other connections' SSL
+ * objects are queued for freeing at the next worker-completion poll. */
+void psp_ssl_connection_free(struct connection *c)
+{
+    struct psp_tls_deferred_free *item;
+    SSL *ssl;
+    if (!c || !c->ssl) return;
+    if (c->ssl == (SSL *)-1) {
+        c->ssl = NULL;
+        return;
+    }
+    ssl = c->ssl;
+    c->ssl = NULL;
+    if (!psp_tls_worker_active) {
+        SSL_free(ssl);
+        return;
+    }
+    item = mem_alloc(sizeof(*item));
+    item->ssl = ssl;
+    item->next = psp_tls_deferred_frees;
+    psp_tls_deferred_frees = item;
+    psp_diag_log("TLS_WORKER", "deferred SSL_free while worker owns wolfSSL");
+}
+
+static void psp_ssl_handshake_poll(void *data)
+{
+    struct psp_tls_handshake_job *job = (struct psp_tls_handshake_job *)data;
+    struct connection *c;
+    struct conn_info *b;
+    int fd = -1, result, error;
+    unsigned long elapsed;
+    if (!job) return;
+    job->timer_id = -1;
+    if (!job->done) {
+        job->timer_id = install_timer(5, psp_ssl_handshake_poll, job);
+        return;
+    }
+
+    c = job->connection;
+    elapsed = psp_diag_time_us() - job->started_us;
+    fd = job->fd;
+    /* Join before reading worker output so completion is fully visible. */
+    sceKernelWaitThreadEnd(job->thread, NULL);
+    sceKernelDeleteThread(job->thread);
+    result = job->result;
+    error = job->error;
+    if (psp_tls_worker_active == job) psp_tls_worker_active = NULL;
+    if (job->cancelled || !c) {
+        psp_diag_log("TLS_WORKER", "cancelled fd=%d duration_us=%lu; releasing detached SSL/socket",
+            job->fd, elapsed);
+        if (job->close_socket) close_socket(&job->fd);
+        if (job->ssl) SSL_free(job->ssl);
+        mem_free(job);
+        psp_tls_drain_deferred_frees();
+        return;
+    }
+    if (c->psp_tls_job == job) c->psp_tls_job = NULL;
+    psp_diag_log("TLS_WORKER", "completed fd=%d duration_us=%lu result=%d wolfssl_error=%d",
+        job->fd, elapsed, result, error);
+    mem_free(job);
+    psp_tls_drain_deferred_frees();
+
+    if (!(b = (struct conn_info *)c->buffer) || !b->sock ||
+        !c->ssl || c->ssl == (SSL *)-1) {
+        psp_diag_log("TLS_HANDSHAKE", "connection state disappeared after worker fd=%d", fd);
+        if (c) {
+            setcstate(c, S_SSL_ERROR);
+            abort_connection(c);
+        }
+        return;
+    }
+    fd = *b->sock;
+    psp_ssl_handshake_result(c, b, fd, result, error);
+}
+
+static void psp_ssl_handshake_retry(void *data)
+{
+    struct connection *c = (struct connection *)data;
+    if (!c) return;
+    c->psp_tls_retry_timer = -1;
+    psp_ssl_handshake_step(c);
+}
+
+/* Detach an in-flight handshake without blocking the browser event loop.
+ * The worker owns its SSL pointer and socket until its poll callback observes
+ * completion; it no longer dereferences the connection after cancellation. */
+void psp_ssl_handshake_cancel(struct connection *c)
+{
+    struct psp_tls_handshake_job *job;
+    if (!c) return;
+    if (c->psp_tls_retry_timer >= 0) {
+        kill_timer(c->psp_tls_retry_timer);
+        c->psp_tls_retry_timer = -1;
+    }
+    job = (struct psp_tls_handshake_job *)c->psp_tls_job;
+    if (!job) return;
+    c->psp_tls_job = NULL;
+    job->cancelled = 1;
+    job->connection = NULL;
+    job->close_socket = 1;
+    if (c->sock1 == job->fd) c->sock1 = -1;
+    if (c->sock2 == job->fd) c->sock2 = -1;
+    /* Transfer SSL ownership to the job; its completion poll will free it. */
+    c->ssl = NULL;
+    psp_diag_log("TLS_WORKER", "cancellation detached fd=%d; cleanup deferred until worker exits",
+        job->fd);
+}
+
+static int psp_ssl_start_handshake_worker(struct connection *c, int fd)
+{
+    struct psp_tls_handshake_job *job;
+    int start_result;
+    job = mem_calloc(sizeof(*job));
+    job->connection = c;
+    job->ssl = c->ssl;
+    job->fd = fd;
+    job->thread = sceKernelCreateThread("Links2TLS", psp_tls_handshake_worker,
+        48, 48 * 1024, PSP_THREAD_ATTR_USER, NULL);
+    job->timer_id = -1;
+    job->started_us = psp_diag_time_us();
+    if (job->thread < 0) {
+        psp_diag_log("TLS_WORKER", "CreateThread failed result=%08X",
+            (unsigned int)job->thread);
+        mem_free(job);
+        return 0;
+    }
+    c->psp_tls_job = job;
+    psp_tls_worker_active = job;
+    setcstate(c, S_SSL_NEG);
+    start_result = sceKernelStartThread(job->thread, sizeof(job), &job);
+    if (start_result < 0) {
+        psp_diag_log("TLS_WORKER", "StartThread failed uid=%d result=%08X",
+            (int)job->thread, (unsigned int)start_result);
+        c->psp_tls_job = NULL;
+        psp_tls_worker_active = NULL;
+        sceKernelDeleteThread(job->thread);
+        mem_free(job);
+        return 0;
+    }
+    job->timer_id = install_timer(5, psp_ssl_handshake_poll, job);
+    psp_diag_log("TLS_WORKER", "started fd=%d uid=%d priority=48 poll_ms=5",
+        fd, (int)job->thread);
+    return 1;
+}
+
+static void psp_ssl_handshake_step(struct connection *c)
+{
+    struct conn_info *b = (struct conn_info *)c->buffer;
+    int fd;
+    if (!b || !b->sock || !c->ssl || c->ssl == (SSL *)-1) {
+        psp_diag_log("TLS_HANDSHAKE", "invalid handshake state c=%p ssl=%p buffer=%p",
+            c, c ? c->ssl : NULL, c ? c->buffer : NULL);
+        setcstate(c, S_SSL_ERROR);
+        abort_connection(c);
+        return;
+    }
+    fd = *b->sock;
+    if (c->psp_tls_job) return;
+    set_handlers(fd, NULL, NULL, NULL, NULL);
+
+    /* wolfSSL uses process-global PSP RNG state in this build. Keep handshake
+     * crypto serialized while allowing the browser event loop to run. */
+    if (psp_tls_worker_active) {
+        setcstate(c, S_SSL_NEG);
+        if (c->psp_tls_retry_timer < 0)
+            c->psp_tls_retry_timer = install_timer(10, psp_ssl_handshake_retry, c);
+        return;
+    }
+    if (psp_ssl_start_handshake_worker(c, fd)) return;
+
+    /* Do not fall back to wolfSSL_connect() on the browser thread: that is
+     * the exact 700 ms+ event-loop stall measured in the diagnostic log. If
+     * PSP cannot allocate a worker, fail this connection cleanly instead. */
+    psp_diag_log("TLS_WORKER", "worker unavailable; aborting HTTPS handshake fd=%d", fd);
+    setcstate(c, S_SSL_ERROR);
+    abort_connection(c);
+}
+
+static void psp_ssl_begin_retry(void *data)
+{
+    struct connection *c = (struct connection *)data;
+    if (!c) return;
+    c->psp_tls_retry_timer = -1;
+    psp_ssl_begin(c);
 }
 
 static void psp_ssl_begin(struct connection *c)
@@ -199,6 +433,15 @@ static void psp_ssl_begin(struct connection *c)
         psp_diag_log("TLS_HANDSHAKE", "cannot start without connection info");
         setcstate(c, S_SSL_ERROR);
         abort_connection(c);
+        return;
+    }
+    /* wolfSSL_new() can touch the PSP backend's shared RNG seed state. Do
+     * not create another session while the worker is inside wolfSSL_connect;
+     * retry from the main loop after the in-flight handshake completes. */
+    if (psp_tls_worker_active) {
+        setcstate(c, S_SSL_NEG);
+        if (c->psp_tls_retry_timer < 0)
+            c->psp_tls_retry_timer = install_timer(10, psp_ssl_begin_retry, c);
         return;
     }
     if (c->ssl == (SSL *)-1) {
@@ -220,6 +463,22 @@ static void psp_ssl_begin(struct connection *c)
         }
     }
     psp_ssl_handshake_step(c);
+}
+
+static void psp_tls_read_retry(void *data)
+{
+    struct connection *c = (struct connection *)data;
+    if (!c) return;
+    c->psp_tls_retry_timer = -1;
+    read_select(c);
+}
+
+static void psp_tls_write_retry(void *data)
+{
+    struct connection *c = (struct connection *)data;
+    if (!c) return;
+    c->psp_tls_retry_timer = -1;
+    write_select(c);
 }
 
 void ssl_want_read(struct connection *c)
@@ -450,6 +709,17 @@ void write_select(struct connection *c)
 		abort_connection(c);
 		return;
 	}
+#if defined(PSP) && defined(HAVE_SSL)
+	/* wolfSSL is built SINGLE_THREADED. While the handshake worker is inside
+	 * wolfSSL, defer other sessions' TLS writes instead of calling wolfSSL from
+	 * the browser thread concurrently. */
+	if (c->ssl && psp_tls_worker_active) {
+		set_handlers(wb->sock, NULL, NULL, NULL, NULL);
+		if (c->psp_tls_retry_timer < 0)
+			c->psp_tls_retry_timer = install_timer(5, psp_tls_write_retry, c);
+		return;
+	}
+#endif
 	set_timeout(c);
 	/*printf("ws: %d\n",wb->len-wb->pos);
 	for (wr = wb->pos; wr < wb->len; wr++) printf("%c", wb->data[wr]);
@@ -569,6 +839,15 @@ void read_select(struct connection *c)
 		return;
 	}
 	set_handlers(rb->sock, NULL, NULL, NULL, NULL);
+#if defined(PSP) && defined(HAVE_SSL)
+	/* Match write_select(): do not call into the SINGLE_THREADED wolfSSL
+	 * library from the event loop while its handshake worker is active. */
+	if (c->ssl && psp_tls_worker_active) {
+		if (c->psp_tls_retry_timer < 0)
+			c->psp_tls_retry_timer = install_timer(5, psp_tls_read_retry, c);
+		return;
+	}
+#endif
 	if ((unsigned)rb->len > MAXINT - sizeof(struct read_buffer) - READ_SIZE) overalloc();
 	rb = mem_realloc(rb, sizeof(struct read_buffer) + rb->len + READ_SIZE);
 	c->buffer = rb;

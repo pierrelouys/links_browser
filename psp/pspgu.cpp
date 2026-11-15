@@ -266,6 +266,18 @@ static void redraw_mouse(void);
 static void pspgu_mouse_move(int dx, int dy, int fl)
 {
 	struct event ev;
+	int before_x = mouse_x, before_y = mouse_y;
+	int unclamped_x = mouse_x + dx, unclamped_y = mouse_y + dy;
+	int has_device = current_virtual_device != NULL;
+	int has_handler = has_device && current_virtual_device->mouse_handler != NULL;
+	static unsigned long last_cursor_trace_us = 0;
+	char callback_context[144];
+	unsigned long started_us = psp_diag_time_us();
+	unsigned long handler_us = 0, redraw_us = 0;
+	int trace_cursor = (dx || dy) &&
+		(!last_cursor_trace_us || started_us - last_cursor_trace_us >= 50000UL);
+	if (trace_cursor) last_cursor_trace_us = started_us;
+
 	mouse_x += dx;
 	mouse_y += dy;
 	ev.ev = EV_MOUSE;
@@ -276,9 +288,83 @@ static void pspgu_mouse_move(int dx, int dy, int fl)
 	ev.x = mouse_x;
 	ev.y = mouse_y;
 	ev.b = B_MOVE;
-	if (!current_virtual_device) return;
-	if (current_virtual_device->mouse_handler) current_virtual_device->mouse_handler(current_virtual_device, ev.x, ev.y, fl/*ev.b*/);
-	redraw_mouse();
+
+	if (trace_cursor) {
+		psp_diag_context_get(callback_context, sizeof(callback_context));
+		psp_diag_log("CURSOR_APPLY_BEGIN",
+			"thread=%d delta=(%d,%d) before=(%d,%d) unclamped=(%d,%d) after=(%d,%d) bounds=(%d,%d) flags=0x%04x device=%d handler=%d %s",
+			(int)sceKernelGetThreadId(), dx, dy, before_x, before_y,
+			unclamped_x, unclamped_y, mouse_x, mouse_y,
+			gu_data.virt_width, gu_data.virt_height, (unsigned int)fl,
+			has_device, has_handler, callback_context);
+	}
+	if (!has_device) {
+		if (trace_cursor)
+			psp_diag_log("CURSOR_HANDLER_SKIP", "reason=no_current_virtual_device coords=(%d,%d)", mouse_x, mouse_y);
+		return;
+	}
+	/* Draw the pointer before entering browser event code. On complex pages
+	 * passive EV_MOUSE/B_MOVE hit-testing can be expensive, so it remains
+	 * suppressed on analog samples. A held-button B_DRAG is different: the
+	 * browser needs every drag sample to update document and dialog scrollbars
+	 * (including the bookmarks/list editor scrollbar). Never suppress it. */
+	{
+		unsigned long redraw_started_us = psp_diag_time_us();
+		redraw_mouse();
+		redraw_us = psp_diag_time_us() - redraw_started_us;
+	}
+	if ((fl & BM_ACT) == B_MOVE) {
+		if (trace_cursor) {
+			psp_diag_context_get(callback_context, sizeof(callback_context));
+			psp_diag_log("CURSOR_ANALOG_MOVE_SKIPPED",
+				"reason=passive_move coords=(%d,%d) redraw_us=%lu device=%d handler=%d %s",
+				mouse_x, mouse_y, redraw_us, has_device, has_handler, callback_context);
+		}
+		if (trace_cursor) {
+			psp_diag_context_get(callback_context, sizeof(callback_context));
+			psp_diag_log("CURSOR_APPLY_END",
+				"thread=%d after=(%d,%d) moved=%d handler_us=0 redraw_us=%lu total_us=%lu dirty=%d pspgu_active=%d background=(%d,%d) mouse_hidden=%d %s",
+				(int)sceKernelGetThreadId(), mouse_x, mouse_y,
+				(before_x != mouse_x || before_y != mouse_y), redraw_us,
+				psp_diag_time_us() - started_us, (int)s_bbDirty,
+				pspgu_active, background_x, background_y, global_mouse_hidden, callback_context);
+		}
+		return;
+	}
+	if ((fl & BM_ACT) == B_DRAG && trace_cursor) {
+		psp_diag_context_get(callback_context, sizeof(callback_context));
+		psp_diag_log("CURSOR_ANALOG_DRAG_DISPATCH",
+			"coords=(%d,%d) buttons=0x%04x redraw_us=%lu device=%d handler=%d %s",
+			mouse_x, mouse_y, (unsigned int)(fl & BM_BUTT), redraw_us,
+			has_device, has_handler, callback_context);
+	}
+	if (current_virtual_device->mouse_handler) {
+		unsigned long handler_started_us = psp_diag_time_us();
+		psp_diag_context_begin("MOUSE_HANDLER", "current_virtual_device->mouse_handler",
+			"PSP mouse button event dispatch");
+		current_virtual_device->mouse_handler(current_virtual_device, ev.x, ev.y, fl/*ev.b*/);
+		psp_diag_context_end();
+		handler_us = psp_diag_time_us() - handler_started_us;
+		/* Drag handlers can repaint the document, so refresh the pointer after
+		 * dispatch as well as before it. */
+		{
+			unsigned long redraw_started_us = psp_diag_time_us();
+			redraw_mouse();
+			redraw_us += psp_diag_time_us() - redraw_started_us;
+		}
+	} else if (trace_cursor) {
+		psp_diag_log("CURSOR_HANDLER_SKIP", "reason=no_mouse_handler coords=(%d,%d) device=%p",
+			mouse_x, mouse_y, current_virtual_device);
+	}
+	if (trace_cursor) {
+		psp_diag_context_get(callback_context, sizeof(callback_context));
+		psp_diag_log("CURSOR_APPLY_END",
+			"thread=%d after=(%d,%d) moved=%d handler_us=%lu redraw_us=%lu total_us=%lu dirty=%d pspgu_active=%d background=(%d,%d) mouse_hidden=%d %s",
+			(int)sceKernelGetThreadId(), mouse_x, mouse_y,
+			(before_x != mouse_x || before_y != mouse_y), handler_us, redraw_us,
+			psp_diag_time_us() - started_us, (int)s_bbDirty,
+				pspgu_active, background_x, background_y, global_mouse_hidden, callback_context);
+	}
 }
 
 #define mouse_getscansegment(buf,x,y,w) memcpy(buf,gu_data.virtbuffer+y*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size,w)
@@ -578,22 +664,65 @@ static void redraw_mouse(void){
 
 void pspSetMouse(int x, int y)
 {
+	int old_x = mouse_x, old_y = mouse_y;
+	unsigned long started_us = psp_diag_time_us();
 	mouse_x = x;
 	mouse_y = y;
 
 	redraw_mouse();
 
 	s_bbDirty = truE;
+	psp_diag_log("CURSOR_SET", "thread=%d caller=pspSetMouse before=(%d,%d) after=(%d,%d) elapsed_us=%lu",
+		(int)sceKernelGetThreadId(), old_x, old_y, mouse_x, mouse_y,
+		psp_diag_time_us() - started_us);
 }
 
 void pspInputThread(void *)
 {
 	static int oldButtonMask = 0;
+	static unsigned long previous_sample_us = 0;
+	static unsigned long last_active_report_us = 0;
+	static unsigned long last_no_move_report_us = 0;
+	static unsigned long last_suppressed_report_us = 0;
+	static unsigned long last_viewport_report_us = 0;
+	static unsigned long no_move_since_us = 0;
+	static int previous_lx = -1, previous_ly = -1;
+	static int previous_analog_active = 0;
+	static int previous_input_enabled = -1;
+	static int input_trace_started = 0;
+	static unsigned int sample_count = 0;
+	static unsigned int consecutive_no_move = 0;
 	int deltax = 0, deltay = 0;
+	int analog_active = 0;
+	int input_enabled = (g_PSPEnableInput == truE);
+	int cursor_before_x = mouse_x, cursor_before_y = mouse_y;
+	unsigned long sample_now_us = psp_diag_time_us();
+	unsigned long sample_gap_us = previous_sample_us ? sample_now_us - previous_sample_us : 0;
+	char callback_context[144];
 	static int danzeff_x = PSP_SCREEN_WIDTH/2-(64*3/2), danzeff_y = PSP_SCREEN_HEIGHT/2-(64*3/2);
 	SceCtrlData pad;
 	SceCtrlLatch latch;
 	unsigned short	fl	= 0;
+	int pad_read_result = -1, latch_read_result = -1;
+
+	sample_count++;
+	if (!input_trace_started) {
+		psp_diag_log("INPUT_START", "function=pspInputThread timer_rearm_ms=10 yield_us=1000 analog_center=128 speed_factor=%d thread=%d",
+			g_PSPConfig.mouse_speed_factor, (int)sceKernelGetThreadId());
+		input_trace_started = 1;
+	}
+	if (previous_input_enabled != input_enabled) {
+		psp_diag_log("INPUT_STATE", "enabled=%d previous=%d thread=%d sample=%u",
+			input_enabled, previous_input_enabled, (int)sceKernelGetThreadId(), sample_count);
+		previous_input_enabled = input_enabled;
+	}
+	if (sample_gap_us > 20000UL) {
+		psp_diag_context_get(callback_context, sizeof(callback_context));
+		psp_diag_log("INPUT_GAP", "sample=%u gap_us=%lu thread=%d input_enabled=%d render_enabled=%d %s",
+			sample_count, sample_gap_us, (int)sceKernelGetThreadId(),
+			input_enabled, (int)g_PSPEnableRendering, callback_context);
+	}
+	previous_sample_us = sample_now_us;
 
 	if ( g_PSPEnableInput == truE )
 	{
@@ -604,12 +733,45 @@ void pspInputThread(void *)
 			cls_redraw_all_terminals();
 		}
 
-		sceCtrlReadBufferPositive(&pad, 1);
-		sceCtrlReadLatch(&latch);
-
+		pad_read_result = sceCtrlReadBufferPositive(&pad, 1);
+		latch_read_result = sceCtrlReadLatch(&latch);
+		analog_active = (pad.Lx != 128 || pad.Ly != 128);
+		if (latch.uiMake || latch.uiBreak) {
+			psp_diag_log("INPUT_BUTTON", "sample=%u make=0x%08x break=0x%08x press=0x%08x oldMask=0x%08x",
+				sample_count, (unsigned int)latch.uiMake,
+				(unsigned int)latch.uiBreak, (unsigned int)latch.uiPress,
+				(unsigned int)oldButtonMask);
+		}
+		if (pad_read_result < 0 || latch_read_result < 0)
+			psp_diag_log("INPUT_READ_ERROR", "sample=%u read_buffer=%d read_latch=%d",
+				sample_count, pad_read_result, latch_read_result);
+		if (analog_active && !previous_analog_active)
+			psp_diag_log("INPUT_AXIS_START", "sample=%u axes=(%u,%u) buttons=0x%08x",
+				sample_count, (unsigned int)pad.Lx, (unsigned int)pad.Ly,
+				(unsigned int)pad.Buttons);
+		else if (!analog_active && previous_analog_active)
+			psp_diag_log("INPUT_AXIS_RELEASE", "sample=%u axes=(%u,%u) cursor=(%d,%d)",
+				sample_count, (unsigned int)pad.Lx, (unsigned int)pad.Ly,
+				mouse_x, mouse_y);
+		previous_analog_active = analog_active;
+		if (!analog_active) {
+			consecutive_no_move = 0;
+			no_move_since_us = 0;
+		}
 
 		if (sf_danzeffOn)
 		{
+			if (analog_active &&
+			    (!last_suppressed_report_us || sample_now_us - last_suppressed_report_us >= 50000UL)) {
+				psp_diag_context_get(callback_context, sizeof(callback_context));
+				psp_diag_log("INPUT_CURSOR_SUPPRESSED",
+					"thread=%d sample=%u mode=danzeff reason=onscreen_keyboard_mode axes=(%u,%u) raw_offset=(%d,%d) cursor=(%d,%d) %s",
+					(int)sceKernelGetThreadId(), sample_count,
+					(unsigned int)pad.Lx, (unsigned int)pad.Ly,
+					(int)pad.Lx - 128, (int)pad.Ly - 128, mouse_x, mouse_y,
+					callback_context);
+				last_suppressed_report_us = sample_now_us;
+			}
 
 			if (latch.uiMake)
 			{
@@ -681,8 +843,26 @@ void pspInputThread(void *)
 				deltay = (pad.Ly - 128)/g_PSPConfig.mouse_speed_factor;
 			}
 
+			if (analog_active &&
+			    (sample_now_us - last_active_report_us >= 50000UL)) {
+				psp_diag_context_get(callback_context, sizeof(callback_context));
+				psp_diag_log("INPUT_SAMPLE",
+					"thread=%d sample=%u axes=(%u,%u) axes_changed_since_report=%d raw_offset=(%d,%d) scaled_delta=(%d,%d) speed=%d buttons=0x%08x trigger=%d cursor=(%d,%d) %s",
+					(int)sceKernelGetThreadId(), sample_count,
+					(unsigned int)pad.Lx, (unsigned int)pad.Ly,
+					(pad.Lx != previous_lx || pad.Ly != previous_ly),
+					(int)pad.Lx - 128, (int)pad.Ly - 128, deltax, deltay,
+					g_PSPConfig.mouse_speed_factor, (unsigned int)pad.Buttons,
+					!!(pad.Buttons & PSP_CTRL_LTRIGGER), mouse_x, mouse_y,
+					callback_context);
+				last_active_report_us = sample_now_us;
+				previous_lx = pad.Lx;
+				previous_ly = pad.Ly;
+			}
 			if (pad.Buttons & PSP_CTRL_LTRIGGER)
 			{
+				int old_row_offset = s_BbRowOffset;
+				int old_col_offset = s_BbColOffset;
 				s_BbRowOffset += deltay;
 				s_BbColOffset += deltax;
 
@@ -693,10 +873,31 @@ void pspInputThread(void *)
 				if (s_BbRowOffset > (gu_data.virt_height - gu_data.display_height)) 
 					s_BbRowOffset = gu_data.virt_height - gu_data.display_height;
 
+				if (analog_active &&
+				    (!last_suppressed_report_us || sample_now_us - last_suppressed_report_us >= 50000UL)) {
+					psp_diag_context_get(callback_context, sizeof(callback_context));
+					psp_diag_log("INPUT_CURSOR_SUPPRESSED",
+						"thread=%d sample=%u mode=viewport_pan reason=L_trigger_routes_stick_to_viewport axes=(%u,%u) delta=(%d,%d) viewport_before=(%d,%d) viewport_after=(%d,%d) cursor=(%d,%d) %s",
+						(int)sceKernelGetThreadId(), sample_count,
+						(unsigned int)pad.Lx, (unsigned int)pad.Ly,
+						deltax, deltay, old_col_offset, old_row_offset,
+						s_BbColOffset, s_BbRowOffset, mouse_x, mouse_y,
+						callback_context);
+					last_suppressed_report_us = sample_now_us;
+				}
 				s_bbDirty = truE;
+				if (analog_active &&
+				    (old_row_offset != s_BbRowOffset || old_col_offset != s_BbColOffset) &&
+				    (!last_viewport_report_us || sample_now_us - last_viewport_report_us >= 50000UL)) {
+					psp_diag_log("INPUT_VIEWPORT_PAN", "sample=%u delta=(%d,%d) offset_before=(%d,%d) offset_after=(%d,%d) cursor=(%d,%d)",
+						sample_count, deltax, deltay, old_col_offset, old_row_offset,
+						s_BbColOffset, s_BbRowOffset, mouse_x, mouse_y);
+					last_viewport_report_us = sample_now_us;
+				}
 			}
 			else
 			{
+				int before_move_x = mouse_x, before_move_y = mouse_y;
 				fl	= B_MOVE;
 				if (pad.Buttons & PSP_CTRL_CROSS)
 				{
@@ -706,8 +907,37 @@ void pspInputThread(void *)
 				{
 					fl = B_DRAG | B_RIGHT;
 				}
-				/* calls handler */
+				/* Calls the cursor/device handler. Compare controller intent with the
+				 * actual cursor coordinate change after the complete dispatch. */
 				pspgu_mouse_move(deltax, deltay, fl);
+				if (analog_active && mouse_x == before_move_x && mouse_y == before_move_y) {
+					consecutive_no_move++;
+					if (!no_move_since_us) no_move_since_us = sample_now_us;
+					if (!last_no_move_report_us || sample_now_us - last_no_move_report_us >= 50000UL) {
+						const char *reason = (deltax == 0 && deltay == 0) ? "scaled_delta_zero" :
+							((before_move_x == 0 && deltax < 0) ||
+							 (before_move_y == 0 && deltay < 0) ||
+							 (before_move_x >= gu_data.virt_width - 1 && deltax > 0) ||
+							 (before_move_y >= gu_data.virt_height - 1 && deltay > 0)) ? "cursor_at_boundary" :
+							(!current_virtual_device || !current_virtual_device->mouse_handler) ? "missing_device_or_handler" :
+							"cursor_coordinate_unchanged_check_dispatch";
+						psp_diag_context_get(callback_context, sizeof(callback_context));
+						psp_diag_log("INPUT_NO_CURSOR_MOVE",
+							"thread=%d sample=%u axes=%u,%u raw=%d,%d d=%d,%d xy=%d,%d>%d,%d reason=%s n=%u no_move_us=%lu dev=%d handler=%d %s",
+							(int)sceKernelGetThreadId(), sample_count,
+							(unsigned int)pad.Lx, (unsigned int)pad.Ly,
+							(int)pad.Lx - 128, (int)pad.Ly - 128, deltax, deltay,
+							before_move_x, before_move_y, mouse_x, mouse_y, reason, consecutive_no_move,
+							sample_now_us - no_move_since_us,
+							current_virtual_device != NULL,
+							current_virtual_device && current_virtual_device->mouse_handler != NULL,
+							callback_context);
+						last_no_move_report_us = sample_now_us;
+					}
+				} else if (analog_active) {
+					consecutive_no_move = 0;
+					no_move_since_us = 0;
+				}
 			}
 
 
@@ -836,6 +1066,15 @@ void pspInputThread(void *)
 			}
 		}
 	}
+	{
+		unsigned long callback_elapsed_us = psp_diag_time_us() - sample_now_us;
+		if (callback_elapsed_us >= 4000UL) {
+			psp_diag_context_get(callback_context, sizeof(callback_context));
+			psp_diag_log("INPUT_CALLBACK_SLOW", "sample=%u duration_us=%lu enabled=%d axes_active=%d cursor_before=(%d,%d) cursor_after=(%d,%d) %s",
+				sample_count, callback_elapsed_us, input_enabled, analog_active,
+				cursor_before_x, cursor_before_y, mouse_x, mouse_y, callback_context);
+		}
+	}
 	sceKernelDelayThread(1000); /* yield for 1 ms */
 
 	// Restart Input Timer
@@ -873,6 +1112,8 @@ int psp_resolution_get(int *x, int *y)
 	
 int render_thread(SceSize args, void *argp)
 {
+	static unsigned long previous_frame_end_us = 0;
+	static unsigned int rendered_frames = 0;
 	psp_diag_log("GU_THREAD", "render start uid=%d", (int)sceKernelGetThreadId());
 	(void)args;
 	(void)argp;
@@ -884,6 +1125,14 @@ int render_thread(SceSize args, void *argp)
 	{
 		if (g_PSPEnableRendering && s_bbDirty)
 		{
+			unsigned long frame_started_us = psp_diag_time_us();
+			unsigned long frame_gap_us = previous_frame_end_us ? frame_started_us - previous_frame_end_us : 0;
+			int frame_mouse_x = mouse_x, frame_mouse_y = mouse_y;
+			rendered_frames++;
+			if (frame_gap_us >= 50000UL)
+				psp_diag_log("GU_FRAME_GAP", "thread=%d frame=%u gap_us=%lu dirty=%d mouse=(%d,%d) virt=%dx%d",
+					(int)sceKernelGetThreadId(), rendered_frames, frame_gap_us, (int)s_bbDirty,
+					frame_mouse_x, frame_mouse_y, gu_data.virt_width, gu_data.virt_height);
 			/* Controller input is handled by the input thread.  The old code
 			 * sampled it again here and assigned viewport values that were
 			 * never used by the renderer.  Avoid the redundant read. */
@@ -1009,6 +1258,14 @@ int render_thread(SceSize args, void *argp)
 			gScreen->SwapBuffers();
 
 			s_bbDirty = falsE;
+			{
+				unsigned long frame_elapsed_us = psp_diag_time_us() - frame_started_us;
+				if (frame_elapsed_us >= 30000UL)
+					psp_diag_log("GU_FRAME_SLOW", "thread=%d frame=%u duration_us=%lu mouse=(%d,%d) dirty_after=%d",
+						(int)sceKernelGetThreadId(), rendered_frames, frame_elapsed_us, frame_mouse_x,
+						frame_mouse_y, (int)s_bbDirty);
+				previous_frame_end_us = psp_diag_time_us();
+			}
 		}
 
 		sceKernelDelayThread(1000); /* yield for 1 ms; rendering is dirty-flag driven */

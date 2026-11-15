@@ -155,6 +155,10 @@ x #endif*/
 #endif
 #endif
 
+#ifdef PSP
+#include "psp_oom.h"
+#endif
+
 #ifdef HAVE_NETINET_IN_SYSTM_H
 #include <netinet/in_systm.h>
 #else
@@ -365,9 +369,13 @@ struct alloc_header {
 
 static inline void malloc_oom(void)
 {
+#ifdef PSP
+	psp_oom_raise("raw malloc", 0, __FILE__, __LINE__);
+#else
 	error((unsigned char *)"ERROR: out of memory (malloc returned NULL)\n");
 	fatal_tty_exit();
 	exit(RET_FATAL);
+#endif
 }
 
 #ifdef LEAK_DEBUG
@@ -386,6 +394,59 @@ unsigned char *get_mem_comment(void *);
 
 #else
 
+#ifdef PSP
+static inline void *psp_links_mem_alloc(size_t size, const char *file, int line)
+{
+	if (!size) return DUMMY;
+	if (size > MAXINT) overalloc();
+	return psp_oom_malloc(size, file, line);
+}
+
+static inline void *psp_links_mem_calloc(size_t size, const char *file, int line)
+{
+	if (!size) return DUMMY;
+	if (size > MAXINT) overalloc();
+	return psp_oom_calloc(size, file, line);
+}
+
+static inline void psp_links_mem_free(void *p)
+{
+	if (p == DUMMY) return;
+	if (!p) {
+		internal((unsigned char *)"mem_free(NULL)");
+		return;
+	}
+	free(p);
+}
+
+static inline void *psp_links_mem_realloc(void *p, size_t size, const char *file, int line)
+{
+	if (p == DUMMY) return psp_links_mem_alloc(size, file, line);
+	if (!p) {
+		internal((unsigned char *)"mem_realloc(NULL, %d)", size);
+		return NULL;
+	}
+	if (!size) {
+		psp_links_mem_free(p);
+		return DUMMY;
+	}
+	if (size > MAXINT) overalloc();
+	return psp_oom_realloc(p, size, file, line);
+}
+
+#define mem_alloc(x) psp_links_mem_alloc((x), __FILE__, __LINE__)
+#define mem_calloc(x) psp_links_mem_calloc((x), __FILE__, __LINE__)
+#define mem_free(x) psp_links_mem_free(x)
+#define mem_realloc(x, y) psp_links_mem_realloc((x), (y), __FILE__, __LINE__)
+
+static inline void *debug_mem_alloc(unsigned char *f, int l, size_t s) { return psp_links_mem_alloc(s, (const char *)f, l); }
+static inline void *debug_mem_calloc(unsigned char *f, int l, size_t s) { return psp_links_mem_calloc(s, (const char *)f, l); }
+static inline void debug_mem_free(unsigned char *f, int l, void *p) { psp_links_mem_free(p); }
+static inline void *debug_mem_realloc(unsigned char *f, int l, void *p, size_t s) { return psp_links_mem_realloc(p, s, (const char *)f, l); }
+static inline void set_mem_comment(void *p, unsigned char *c, int l) {}
+static inline unsigned char *get_mem_comment(void *p) { return (unsigned char *)""; }
+
+#else
 static inline void *mem_alloc(size_t size)
 {
 	void *p;
@@ -447,6 +508,7 @@ static inline void *debug_mem_realloc(unsigned char *f, int l, void *p, size_t s
 static inline void set_mem_comment(void *p, unsigned char *c, int l) {}
 static inline unsigned char *get_mem_comment(void *p){return (unsigned char *)"";}
 #endif
+#endif
 
 static inline unsigned upcase(unsigned a)
 {
@@ -506,7 +568,22 @@ static inline unsigned char *debug_stracpy(unsigned char *f, int l, unsigned cha
 
 #endif
 
-#if !defined(HAVE_SIGSETJMP) || !defined(HAVE_SETJMP_H)
+#if defined(PSP) && defined(HAVE_SETJMP_H) && !defined(HAVE_SIGSETJMP)
+/* PSP has ordinary setjmp/longjmp but no sigsetjmp. Use the same protected
+ * callback stack for controlled allocator-failure unwinding; PSP does not
+ * install the POSIX signals handled by the upstream OOPS implementation. */
+#ifndef OOPS
+#define OOPS
+#endif
+#define PSP_OOPS_SETJMP_FALLBACK 1
+#define sigjmp_buf jmp_buf
+#ifdef sigsetjmp
+#undef sigsetjmp
+#endif
+#define sigsetjmp(env, save_mask) setjmp(env)
+#endif
+
+#if (!defined(HAVE_SIGSETJMP) || !defined(HAVE_SETJMP_H)) && !defined(PSP_OOPS_SETJMP_FALLBACK)
 #ifdef OOPS
 #undef OOPS
 #endif
@@ -519,7 +596,11 @@ static inline void xpr(void) {}
 #else
 sigjmp_buf *new_stack_frame(void);
 void xpr(void);
+#ifdef PSP
+#define pr(code) if (!sigsetjmp(*new_stack_frame(), 1)) {do {code;} while (0); xpr();} else if (psp_oom_pending()) { psp_oom_release_prot_frame(); psp_oom_rethrow(); } else
+#else
 #define pr(code) if (!sigsetjmp(*new_stack_frame(), 1)) {do {code;} while (0); xpr();} else
+#endif
 void nopr(void);
 #endif
 
@@ -941,6 +1022,18 @@ ttime get_time(void);
 
 void *get_handler(int, int);
 void set_handlers(int, void (*)(void *), void (*)(void *), void (*)(void *), void *);
+#ifdef PSP
+int register_bottom_half_traced(void (*)(void *), void *, const char *);
+int install_timer_traced(ttime, void (*)(void *), void *, const char *);
+void set_handlers_traced(int, void (*)(void *), void (*)(void *),
+                         void (*)(void *), void *, const char *,
+                         const char *, const char *);
+#define register_bottom_half(fn, data) register_bottom_half_traced((fn), (data), #fn)
+#define install_timer(interval, fn, data) install_timer_traced((interval), (fn), (data), #fn)
+#define set_handlers(fd, read_fn, write_fn, error_fn, data) \
+    set_handlers_traced((fd), (read_fn), (write_fn), (error_fn), (data), \
+                        #read_fn, #write_fn, #error_fn)
+#endif
 void install_signal_handler(int, void (*)(void *), void *, int);
 void interruptible_signal(int sig, int in);
 void set_sigcld(void);
@@ -1056,6 +1149,12 @@ struct connection {
 #ifdef HAVE_SSL
 	SSL *ssl;
 	int no_tsl;
+#endif
+#if defined(PSP) && defined(HAVE_SSL)
+	/* PSP TLS handshakes run on a worker so certificate verification does not
+	 * monopolize the browser input/event loop. */
+	void *psp_tls_job;
+	int psp_tls_retry_timer;
 #endif
 };
 
@@ -1222,6 +1321,10 @@ struct read_buffer {
 };
 
 void exception(struct connection *);
+#if defined(PSP) && defined(HAVE_SSL)
+void psp_ssl_handshake_cancel(struct connection *);
+void psp_ssl_connection_free(struct connection *);
+#endif
 void close_socket(int *);
 void make_connection(struct connection *, int, int *, void (*)(struct connection *));
 int get_pasv_socket(struct connection *, int, int *, unsigned char *);

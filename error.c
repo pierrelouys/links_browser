@@ -396,11 +396,13 @@ sigjmp_buf *new_stack_frame(void)
 {
 	struct prot *new;
 	if (!handled) {
+#ifndef PSP
 		install_signal_handler(SIGSEGV, fault, (void *)SIGSEGV, 1);
 		install_signal_handler(SIGBUS, fault, (void *)SIGBUS, 1);
 		install_signal_handler(SIGFPE, fault, (void *)SIGFPE, 1);
 		install_signal_handler(SIGILL, fault, (void *)SIGILL, 1);
 		install_signal_handler(SIGABRT, fault, (void *)SIGABRT, 1);
+#endif
 		handled = 1;
 	}
 	if (!(new = mem_alloc(sizeof(struct prot)))) return NULL;
@@ -421,5 +423,28 @@ void nopr()
 {
 	free_list(prot);
 }
+
+#ifdef PSP
+static struct prot *psp_oom_popped_frame;
+
+void psp_oom_release_prot_frame(void)
+{
+	if (psp_oom_popped_frame) {
+		free(psp_oom_popped_frame);
+		psp_oom_popped_frame = NULL;
+	}
+}
+
+void psp_oom_rethrow(void)
+{
+	if (!list_empty(prot)) {
+		struct prot *p = prot.next;
+		del_from_list(p);
+		psp_oom_popped_frame = p;
+		longjmp(p->buf, 1);
+	}
+	psp_oom_jump_to_loop();
+}
+#endif
 
 #endif
