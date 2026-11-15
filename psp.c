@@ -1,10 +1,5 @@
 /* PSP platform glue for standalone Links2. */
-#include <stdio.h>
-#include <string.h>
-#include <pspkernel.h>
 #include <pspdebug.h>
-#include <pspctrl.h>
-#include <pspdisplay.h>
 #include "psp.h"
 #include "psp_diag.h"
 
@@ -41,24 +36,14 @@ void app_init_progress(char *message)
         pspDebugScreenPrintf("Initializing: %s\n", message);
 }
 
-/* Used by legacy Links error paths; keep the PSP recovery gesture. */
+/*
+ * Legacy Links error paths still call this symbol.  Keep it as a diagnostic
+ * hook only: old interactive recovery prompts must never write to the PSP
+ * debug screen, disable browser input/rendering, or wait for a button.  The
+ * caller's error remains visible in links2.log without disturbing the UI.
+ */
 void wait_for_triangle(const char *message)
 {
-    SceCtrlLatch latch;
-    int pressed = 0;
-
-    pspDebugScreenPrintf("%s\nPress TRIANGLE to continue.\n",
-                         message ? message : "");
-    g_PSPEnableRendering = falsE;
-    g_PSPEnableInput = falsE;
-    for (;;) {
-        sceDisplayWaitVblankStart();
-        sceCtrlReadLatch(&latch);
-        if (latch.uiMake) pressed |= (latch.uiPress & PSP_CTRL_TRIANGLE);
-        if (latch.uiBreak && pressed) break;
-    }
-    g_PSPEnableInput = truE;
-    g_PSPEnableRendering = truE;
-    psp_reset_graphic_mode();
-    sceDisplayWaitVblankStart();
+    psp_diag_log("LEGACY_ERROR", "suppressed interactive prompt: %s",
+                 message ? message : "(no message)");
 }

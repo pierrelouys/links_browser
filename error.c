@@ -4,6 +4,9 @@
  */
 
 #include "links.h"
+#ifdef PSP
+#include "psp_diag.h"
+#endif
 
 #if DEBUGLEVEL >= 2
 #define RED_ZONE	'R'
@@ -44,9 +47,13 @@ struct list_head memory_list = { &memory_list, &memory_list };
 
 static inline void force_dump(void)
 {
+#ifdef PSP
+	psp_diag_log("FATAL", "forcing core dump");
+#else
 	fprintf(stderr, "\n\033[1m%s\033[0m\n", "Forcing core dump");
 	fflush(stdout);
 	fflush(stderr);
+#endif
 	fatal_tty_exit();
 	raise(SIGSEGV);
 }
@@ -79,6 +86,19 @@ void check_memory_leaks(void)
 
 void er(int b, unsigned char *m, va_list l)
 {
+#ifdef PSP
+	/* PSP diagnostics are file-only.  Do not beep, write an error overlay to
+	 * the debug framebuffer, or sleep while the browser event loop is active. */
+	char message[768];
+	int result;
+
+	result = vsnprintf(message, sizeof(message), (const char *)m, l);
+	if (result < 0) {
+		strncpy(message, "error formatting diagnostic", sizeof(message));
+		message[sizeof(message) - 1] = 0;
+	}
+	psp_diag_log(b ? "ERROR" : "DEBUG", "%s", message);
+#else
 	if (b) fprintf(stderr, "%c", (char)7);
 #ifdef HAVE_VPRINTF
 	vfprintf(stderr, m, l);
@@ -87,6 +107,7 @@ void er(int b, unsigned char *m, va_list l)
 #endif
 	fprintf(stderr, "\n");
 	sleep(1);
+#endif
 }
 
 void error(unsigned char *m, ...)
@@ -144,8 +165,9 @@ void *debug_mem_alloc(unsigned char *file, int line, size_t size)
 	if (!(p = malloc(size + RED_ZONE_INC))) {
 		error("ERROR: out of memory (malloc returned NULL)");
 #ifdef PSP
-		pspDebugScreenPrintf("Out of Memory when: Allocating %ld bytes (called from '%s' line %d)\n", size+RED_ZONE_INC, file, line);
-		pspDebugScreenPrintf("Memory allocated = %ld bytes | JS Mem Allocated = %ld bytes\n", mem_amount, js_zaflaknuto_pameti);
+		psp_diag_log("ERROR", "out of memory allocating %ld bytes at %s:%d; memory_allocated=%ld js_memory_allocated=%ld",
+			(long)(size + RED_ZONE_INC), file, line,
+			(long)mem_amount, (long)js_zaflaknuto_pameti);
 		wait_for_triangle("debug_mem_alloc() out of memory!");
 		terminate_loop = 1;
 		return NULL;

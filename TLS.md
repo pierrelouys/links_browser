@@ -32,18 +32,21 @@ bundle dated **20 May 2026**. They are stored as DER, not PEM, and loaded once
 into one shared wolfSSL context. This avoids a filesystem dependency and avoids
 re-parsing the roots for every connection.
 
-**Certificate validity dates are ignored unconditionally.** A certificate
-whose `notBefore` is in the future or whose `notAfter` is in the past is not
-rejected just because of its date. The PSP RTC may be unset or may have reset
-to 2005, and date validation is not useful in that situation. There is no
-build-date floor, no build-time clock, and no prompt asking the user to accept
-an expired certificate.
+**Peer certificate validity dates are checked against the PSP RTC.** The
+wolfSSL `XTIME()` hook calls `sceRtcGetCurrentClock()` with timezone `0` (UTC)
+and converts that `ScePspDateTime` using `sceRtcGetTime_t()`. It does not use
+libc `time()` or the monotonic kernel uptime counter. If the RTC read or
+conversion fails, the hook returns epoch zero and records a `TLS_CLOCK` error;
+certificate verification then fails closed.
 
-Other checks remain enabled: the chain must terminate at a bundled trust
-anchor, certificate signatures and issuer relationships must validate, and
-the server name (or IPv4 address) must match. Unknown issuers, invalid
-signatures and hostname mismatches still fail. This is an intentional
-convenience trade-off, not a browser suitable for banking or sensitive logins.
+The separate `LowResTimer()` and `TimeNowInMilliseconds()` hooks continue to
+use `sceKernelGetSystemTimeWide()` for elapsed-time calculations, TLS session
+timeouts and TLS 1.3 ticket timing. The bundled trust anchors are loaded with
+`WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY` so a trust-anchor certificate's own validity
+period does not prevent installing it as a trust anchor; this does not disable
+date validation for certificates presented by HTTPS servers. Chain signatures,
+issuer trust and exact hostname/IP matching remain mandatory. Expired or not-yet-
+valid server certificates are rejected.
 
 The bundled root list will age as CAs are added or removed. Updating
 `ca_bundle.h` from a current Mozilla-derived bundle is the way to refresh trust;
@@ -61,10 +64,10 @@ This is only a compatibility-quality seed source, not cryptographic entropy.
 It is deliberately simple because the target is ordinary page access, not
 sensitive logins. wolfSSL's own Hash-DRBG expands the seed for TLS protocol use.
 
-`LowResTimer()`, `TimeNowInMilliseconds()` and `XTIME()` use the PSP monotonic
-system-time counter. These hooks exist only to keep TLS session and TLS 1.3
-ticket timers working when the RTC is unset. They are **not** used to validate
-certificate dates; certificate date errors are ignored separately.
+`LowResTimer()` and `TimeNowInMilliseconds()` use the PSP monotonic
+system-time counter for TLS session and ticket timers. `XTIME()` is deliberately
+different: it reads the PSP RTC in UTC and supplies Unix epoch time to X.509
+certificate date validation.
 
 ## Building offline and dependency contents
 
@@ -123,21 +126,20 @@ to be validated on your PSPDEV installation and emulator/hardware. Useful log
 records are `TLS_INIT`, `TLS_MEMORY`, `TLS_VERIFY`, `TLS_HANDSHAKE` and
 `TLS_IO`.
 
-### PSP certificate-date callback correction
+### PSP certificate-date verification
 
 The verify callback reads its error and depth through
 `wolfSSL_X509_STORE_CTX_get_error()` and
 `wolfSSL_X509_STORE_CTX_get_error_depth()`. Do not access the store context
 fields directly: wolfSSL conditionally changes that structure's layout based
 on build options, and application/library layout differences can otherwise
-make a real certificate date error appear as error 0. Only the two date
-errors are ignored for PSPs with an unreliable RTC; chain, signature, trust
-anchor, and hostname verification remain enabled and fail closed.
+make a real certificate error appear as error 0. All peer-chain verification
+errors, including certificate not-before/not-after failures, are fatal.
 
 
 ## HTTP compatibility and diagnostics update
 
-- Structured network, TLS, resolver, thread, graphics-thread, startup, and session diagnostics go to `links2.log`. stdout/stderr remain attached to the PSP debug screen so startup progress is visible before the browser renderer starts.
+- Structured network, TLS, resolver, thread, graphics-thread, startup, session, and memory diagnostics go to `links2.log`. The PSP malloc-probe memory measurement is logged as `MEMORY` with the total in MB/bytes, probe duration, and sample number; samples are scheduled three seconds apart. stdout/stderr remain attached to the PSP debug screen so startup progress is visible before the browser renderer starts.
 - HTTP 102/103 informational responses (including `103 Early Hints`) are skipped before parsing the final response. `101 Switching Protocols` remains unsupported.
 - Requests advertise `Accept-Encoding: identity`; this client has no gzip/Brotli decoder.
 - HTTP response status/version/header size and final content type, length, transfer encoding and content encoding are logged to identify server-side rejection or unsupported response formats. TLS plaintext read/write byte counts are also logged.
@@ -148,8 +150,10 @@ anchor, and hostname verification remain enabled and fail closed.
 
 ### PSP text-browser compatibility corrections
 
-- `select.c` records returned fd-set/count mismatches. A zero return is treated
-  as a timeout; stale input bits are cleared rather than dispatched as false
+- `select.c` logs only actionable select anomalies and errors: stale fd bits
+  retained on timeout, returned fd-set/count mismatches, and select failures.
+  Normal idle wait/return reports are omitted. A zero return is treated as a
+  timeout; stale input bits are cleared rather than dispatched as false
   read/error notifications. Repeated stale-timeout diagnostics are throttled
   exponentially to avoid writing a log entry on every idle poll.
 - stdout/stderr remain on the PSP debug screen during startup. Structured

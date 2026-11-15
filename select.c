@@ -6,7 +6,6 @@
 
 #include "links.h"
 #ifdef PSP
-#include <pspdebug.h>
 #include "psp_diag.h"
 #endif
 
@@ -435,32 +434,15 @@ void select_loop(void (*init)(void))
 #endif
 #ifdef PSP
 		{
-			static unsigned int psp_socket_select_logs;
-			int watched_fd = -1;
 			int j;
 			int reported_ready;
 			int set_ready = 0;
 			static unsigned int stale_timeout_count;
 			static unsigned int ready_mismatch_count;
-			for (j = 3; j < w_max; j++) {
-				if (FD_ISSET(j, &x_write) || FD_ISSET(j, &x_error) ||
-				    FD_ISSET(j, &x_read)) {
-					watched_fd = j;
-					break;
-				}
-			}
-			if (watched_fd >= 0 && psp_socket_select_logs < 16) {
-				psp_diag_log("SELECT", "wait fd=%d read=%d write=%d except=%d maxfd=%d timeout=%s",
-					watched_fd, FD_ISSET(watched_fd, &x_read),
-					FD_ISSET(watched_fd, &x_write), FD_ISSET(watched_fd, &x_error),
-					w_max, tm ? "set" : "none");
-				psp_socket_select_logs++;
-			}
 			n = loop_select(w_max, &x_read, &x_write, &x_error, tm);
 			reported_ready = n;
 			if (n >= 0) {
-				/* Count distinct descriptors in the returned sets for diagnostics.
-				 * A zero return is a timeout. Some PSP/PPSSPP select layers leave
+				/* A zero return is a timeout. Some PSP/PPSSPP select layers leave
 				 * the input fd bits untouched on timeout, so those bits must never
 				 * be treated as readiness or dispatched as callbacks. */
 				for (j = 0; j < w_max; j++) {
@@ -469,8 +451,7 @@ void select_loop(void (*init)(void))
 				}
 				if (reported_ready == 0 && set_ready > 0) {
 					stale_timeout_count++;
-					/* PPSSPP may preserve fd bits on timeout. Keep the workaround,
-					 * but avoid writing one log line on every idle poll. */
+					/* Keep the workaround, but log only the anomalous condition. */
 					if (stale_timeout_count <= 8 ||
 					    !(stale_timeout_count & (stale_timeout_count - 1)))
 						psp_diag_log("SELECT", "timeout retained %d stale fd bits (count=%u); ignored",
@@ -488,10 +469,6 @@ void select_loop(void (*init)(void))
 					else n = set_ready;
 				}
 			}
-			if (watched_fd >= 0 && psp_socket_select_logs <= 16)
-				psp_diag_log("SELECT", "return fd=%d reported=%d dispatch=%d errno=%d ready_read=%d ready_write=%d ready_except=%d",
-					watched_fd, reported_ready, n, errno, FD_ISSET(watched_fd, &x_read),
-					FD_ISSET(watched_fd, &x_write), FD_ISSET(watched_fd, &x_error));
 		}
 #else
 		n = loop_select(w_max, &x_read, &x_write, &x_error, tm);
@@ -501,8 +478,8 @@ void select_loop(void (*init)(void))
 			fprintf(stderr, "select intr\n");
 #endif
 #ifdef PSP
-			pspDebugScreenPrintf("Network event loop failed (errno=%d).\n", errno);
-			wait_for_triangle("Error.");
+			psp_diag_log("SELECT", "loop_select failed errno=%d", errno);
+			wait_for_triangle("Network event loop failed");
 #else
 			if (errno != EINTR) error("ERROR: select failed: %d", errno);
 			continue;

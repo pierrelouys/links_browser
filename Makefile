@@ -4,11 +4,12 @@
 # No PSPRadio, SDL, POSIX-pthread or pspkit entropy/sweep objects are linked.
 
 # Use every online CPU by default; an explicit command-line -j value may override.
-NPROC := $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
+NPROC := $(shell nproc)
 MAKEFLAGS += -j$(NPROC)
 
 TARGET = Links2
 EXTRA_TARGETS = EBOOT.PBP
+BUILD_PRX = 1
 PSP_EBOOT_TITLE = Links2 PSP
 
 PSPSDK = $(shell psp-config --pspsdk-path)
@@ -32,18 +33,24 @@ LINKS_OBJS = \
  regexp.o sched.o select.o session.o smb.o svgalib.o terminal.o tiff.o \
  types.o url.o view.o view_gr.o win32.o x.o xbm.o
 
-PSP_OBJS = psp_main.o psp.o psp_network.o psp_diag.o psp_tls.o psp/pspgu.o \
+PSP_OBJS = psp_main.o psp.o psp_network.o psp_diag.o psp_tls.o psp_memory.o psp/pspgu.o \
  psp/screen/Screen.o psp/vram/valloc.o psp/danzeff/danzeff.o
 
 OBJS = $(LINKS_OBJS) $(PSP_OBJS)
 
+# Keep the allocator probes as real malloc/realloc/free calls, matching the
+# supplied PSP RAM diagnostic's build settings.
+psp_memory.o: CFLAGS += -fno-builtin-malloc -fno-builtin-realloc -fno-builtin-free
+psp_memory.o psp_main.o session.o: psp_memory.h
+psp_diag.o psp_main.o psp_memory.o select.o: psp_diag.h
+
 # Static wolfSSL must precede the libraries it references. PSP system import
 # stubs are supplied by psp-gcc specs and build.mak; do not list them twice.
 LIBDIR += $(TLS_BUILD)/lib
-LIBS = -lwolfssl -lstdc++ -lpng -ljpeg -lz -lm -lpspgum -lpspgu
+LIBS = -lwolfssl -lstdc++ -lpng -ljpeg -lz -lm -lpspgum -lpspgu -lpsprtc
 
-.PHONY: all tls-deps tls-check dist clean-dist clean-tls
-all: tls-check EBOOT.PBP dist
+.PHONY: all tls-deps tls-check dist clean-dist clean-tls psplink-run
+all: tls-check $(TARGET).prx EBOOT.PBP dist
 
 # Verifies the pinned archive already bundled in this ZIP, unpacks it locally,
 # then builds/caches the PSP static library. This target never accesses network.
@@ -94,7 +101,7 @@ dist: EBOOT.PBP
 	cp links.cfg html.cfg dist/Links2/.links/
 	cp .links/bookmarks.html dist/Links2/.links/bookmarks.html
 	cp dithertable.bin dist/Links2/
-	cp README.md CONTROLS.md TLS.md MILESTONE-2.md MILESTONE-3.md dist/Links2/
+	cp README.md CONTROLS.md TLS.md PSPLINK.md MILESTONE-2.md MILESTONE-3.md dist/Links2/
 
 clean-dist:
 	rm -rf dist
@@ -104,3 +111,7 @@ clean-dist:
 clean-tls:
 	rm -rf "$(TLS_BUILD)"
 	$(RM) $(OBJS) $(TARGET).elf $(TARGET).prx EBOOT.PBP
+
+# Build and launch on a PSP already waiting in PSPLINK over USB.
+psplink-run:
+	./psplink-run.sh

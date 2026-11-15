@@ -56,6 +56,7 @@ extern "C" {
 int env_termsize(int *x, int *y);
 void app_init_progress(char *message);
 void app_init_progress_screen_disable(void);
+/* Legacy compatibility hook: logs the prompt without changing the UI. */
 void wait_for_triangle(const char *message);
 void psp_reset_graphic_mode(void);
 #ifdef __cplusplus

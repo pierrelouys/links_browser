@@ -3,7 +3,8 @@
  * launch working directory). Structured diagnostics are written directly
  * here; stdout/stderr stay on the PSP debug screen during startup and are
  * redirected immediately before the GU browser loop to protect rendered pages.
- * One SceUID append-mode handle is reused by psp_diag_log().
+ * One append-mode handle is shared by all threads; a kernel semaphore
+ * serializes complete diagnostic records.
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -21,20 +22,30 @@
 #define DIAG_PATH_CAPACITY 768
 
 static char diag_path[DIAG_PATH_CAPACITY];
-static int diag_ready;
+static volatile int diag_ready;
 static SceUID diag_fd = -1;
+static SceUID diag_sema = -1;
 
 static void diag_write_line(const char *line, int length)
 {
     int written;
     int total = 0;
+    int locked = 0;
 
-    if (!diag_ready || diag_fd < 0 || !line || length <= 0) return;
+    if (!line || length <= 0) return;
+    if (diag_sema >= 0) {
+        if (sceKernelWaitSema(diag_sema, 1, NULL) < 0) return;
+        locked = 1;
+    }
+    if (!diag_ready || diag_fd < 0) goto done;
     while (total < length) {
         written = sceIoWrite(diag_fd, line + total, length - total);
         if (written <= 0) break;
         total += written;
     }
+
+done:
+    if (locked) sceKernelSignalSema(diag_sema, 1);
 }
 
 int psp_diag_init(void)
@@ -53,6 +64,7 @@ int psp_diag_init(void)
     diag_ready = 0;
     diag_path[0] = 0;
     diag_fd = -1;
+    diag_sema = -1;
 
     errno = 0;
     if (!getcwd(cwd, sizeof(cwd))) {
@@ -107,6 +119,13 @@ int psp_diag_init(void)
         return -1;
     }
 
+    diag_sema = sceKernelCreateSema("links2_diag_log", 0, 1, 1, NULL);
+    if (diag_sema < 0) {
+        sceIoClose(fd);
+        diag_path[0] = 0;
+        return (int)diag_sema;
+    }
+
     diag_fd = fd;
     diag_ready = 1;
     psp_diag_log("BOOT", "diagnostic logging initialized");
@@ -138,7 +157,7 @@ int psp_diag_redirect_stdio(void)
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
-    psp_diag_log("LOG", "stdout and stderr redirected; critical dialogs remain on screen");
+    psp_diag_log("LOG", "stdout and stderr redirected; legacy interactive error prompts are file-only");
     return 0;
 }
 
@@ -169,11 +188,20 @@ void psp_diag_log(const char *tag, const char *format, ...)
 
 void psp_diag_close(void)
 {
+    int locked = 0;
+
     if (diag_ready)
         psp_diag_log("BOOT", "diagnostic logging closed");
+    if (diag_sema >= 0) {
+        if (sceKernelWaitSema(diag_sema, 1, NULL) < 0) return;
+        locked = 1;
+    }
     diag_ready = 0;
     if (diag_fd >= 0) {
         sceIoClose(diag_fd);
         diag_fd = -1;
     }
+    if (locked) sceKernelSignalSema(diag_sema, 1);
+    /* Keep the semaphore alive until process exit so any late caller that
+     * passed the initial ready check can wake and observe diag_ready == 0. */
 }

@@ -6,6 +6,7 @@
 #include "links.h"
 #ifdef PSP
 #include "psp_diag.h"
+#include "psp_memory.h"
 #endif
 
 struct list_head downloads = {&downloads, &downloads};
@@ -205,8 +206,31 @@ void _print_screen_status(struct terminal *term, struct session *ses)
 #ifdef G
 	} else {
 		int l = 0;
-		if (ses->st) g_print_text(drv, term->dev, 0, term->y - G_BFU_FONT_SIZE, bfu_style_wb_mono, ses->st, &l);
-		drv->fill_area(term->dev, l, term->y - G_BFU_FONT_SIZE, term->x, term->y, bfu_bg_color);
+		int status_y = term->y - G_BFU_FONT_SIZE;
+#ifdef PSP
+		unsigned int available_bytes;
+#endif
+		if (ses->st) g_print_text(drv, term->dev, 0, status_y, bfu_style_wb_mono, ses->st, &l);
+#ifdef PSP
+		if (psp_memory_get_available(&available_bytes)) {
+			unsigned char memory_text[16];
+			unsigned int tenths = (available_bytes * 10U + 524288U) / 1048576U;
+			int memory_width, memory_x;
+			snprintf((char *)memory_text, sizeof(memory_text), "%u.%u MB",
+				tenths / 10U, tenths % 10U);
+			memory_width = g_text_width(bfu_style_wb_mono, memory_text);
+			memory_x = term->x - memory_width;
+			if (memory_x < 0) memory_x = 0;
+			drv->fill_area(term->dev, memory_x < l ? memory_x : l,
+				status_y, term->x, term->y, bfu_bg_color);
+			g_print_text(drv, term->dev, memory_x, status_y,
+				bfu_style_wb_mono, memory_text, NULL);
+		} else {
+			drv->fill_area(term->dev, l, status_y, term->x, term->y, bfu_bg_color);
+		}
+#else
+		drv->fill_area(term->dev, l, status_y, term->x, term->y, bfu_bg_color);
+#endif
 #endif
 	}
 }
@@ -241,6 +265,33 @@ void print_screen_status(struct session *ses)
 		if (ses->brl_cursor_mode == 2) set_cursor(ses->term, 0, ses->term->y - 1, 0, ses->term->y - 1);
 	}
 }
+
+#ifdef PSP
+static unsigned int psp_last_memory_generation;
+
+static void psp_memory_status_poll(void *data)
+{
+	struct session *ses;
+	unsigned int generation = psp_memory_generation();
+	(void)data;
+
+	if (generation != psp_last_memory_generation) {
+		psp_last_memory_generation = generation;
+		/* Bypass print_screen_status()'s text-only st_old cache: the status
+		 * string is unchanged, but the memory counter has changed. */
+		foreach(ses, sessions)
+			draw_to_window(ses->win,
+				(void (*)(struct terminal *, void *))_print_screen_status, ses);
+	}
+	install_timer(1000, psp_memory_status_poll, NULL);
+}
+
+void psp_memory_status_poll_init(void)
+{
+	psp_last_memory_generation = psp_memory_generation();
+	install_timer(1000, psp_memory_status_poll, NULL);
+}
+#endif
 
 void print_error_dialog(struct session *ses, struct status *stat, unsigned char *title)
 {

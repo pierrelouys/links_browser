@@ -8,6 +8,7 @@
 #include "psp_diag.h"
 
 #include <pspkernel.h>
+#include <psprtc.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <string.h>
@@ -38,12 +39,36 @@ static unsigned char tls_rng_state[TLS_RNG_SEED_SIZE];
 static unsigned int tls_rng_counter;
 static int tls_rng_ready;
 
-/* USER_TICKS and XTIME must not read the PSP RTC. These hooks use the
- * monotonic kernel counter, not a wall-clock date. Peer certificate dates
- * are handled separately in tls_verify_peer(). */
-long long links2_tls_time(void)
+/* wolfSSL uses XTIME for ASN.1/X.509 certificate validity dates. That must
+ * be calendar time, not PSP uptime. Ask sceRtc for UTC explicitly (tz=0) and
+ * convert through the SDK rather than libc time()/localtime().
+ *
+ * LowResTimer() and TimeNowInMilliseconds() below are USER_TICKS hooks for
+ * elapsed-time calculations and intentionally remain monotonic. */
+static int tls_clock_error_logged;
+
+time_t links2_tls_time(time_t *timer)
 {
-    return (long long)(sceKernelGetSystemTimeWide() / 1000000ULL);
+    ScePspDateTime now;
+    time_t epoch = (time_t)0;
+    int result;
+
+    result = sceRtcGetCurrentClock(&now, 0);
+    if (result >= 0)
+        result = sceRtcCheckValid(&now);
+    if (result >= 0)
+        result = sceRtcGetTime_t(&now, &epoch);
+
+    if (result < 0) {
+        if (!tls_clock_error_logged) {
+            tls_clock_error_logged = 1;
+            psp_diag_log("TLS_CLOCK", "PSP RTC read/conversion failed result=%d; XTIME returns epoch zero", result);
+        }
+        epoch = (time_t)0;
+    }
+
+    if (timer) *timer = epoch;
+    return epoch;
 }
 
 unsigned int LowResTimer(void)
@@ -119,10 +144,10 @@ int links2_tls_seed(unsigned char *output, unsigned int size)
     return 0;
 }
 
-/* Date validation is intentionally disabled: a PSP RTC may be reset to 2005
- * or left unset. We still require a valid chain to one of the bundled roots,
- * valid signatures, and an exact hostname/IP match. Only the two X.509
- * not-before/not-after errors are ignored. */
+/* Require wolfSSL's complete peer-certificate verification result, including
+ * notBefore/notAfter dates. XTIME is backed by sceRtc UTC wall-clock time;
+ * only trust-anchor loading has its separate date exception in tls_load_roots.
+ */
 static int tls_verify_peer(int preverify_ok, WOLFSSL_X509_STORE_CTX *store)
 {
     int verify_error;
@@ -137,17 +162,6 @@ static int tls_verify_peer(int preverify_ok, WOLFSSL_X509_STORE_CTX *store)
     verify_error = wolfSSL_X509_STORE_CTX_get_error(store);
     verify_depth = wolfSSL_X509_STORE_CTX_get_error_depth(store);
 
-    /* With OPENSSL_COMPATIBLE_DEFAULTS, wolfSSL maps its internal date errors
-     * to the OpenSSL-compatible values 9 and 10. Without it, the raw ASN codes
-     * (-150 and -151) are exposed. Accept only these four date-specific codes;
-     * all chain, signature, trust-anchor and hostname errors remain fatal. */
-    if (verify_error == ASN_BEFORE_DATE_E ||
-        verify_error == ASN_AFTER_DATE_E ||
-        verify_error == 9 || verify_error == 10) {
-        psp_diag_log("TLS_VERIFY", "ignoring certificate date error=%d depth=%d (RTC-independent mode)",
-            verify_error, verify_depth);
-        return 1;
-    }
     psp_diag_log("TLS_VERIFY", "certificate verification rejected preverify=%d error=%d depth=%d",
         preverify_ok, verify_error, verify_depth);
     return 0;
@@ -160,6 +174,10 @@ static int tls_load_roots(WOLFSSL_CTX *ctx)
     for (i = 0; i < LINKS2_CA_COUNT; ++i) {
         const unsigned char *der = LINKS2_CA_DER + LINKS2_CA_OFFSETS[i];
         long der_len = (long)(LINKS2_CA_OFFSETS[i + 1] - LINKS2_CA_OFFSETS[i]);
+        /* A configured trust anchor is not a peer certificate in the
+         * certification path. Permit loading its DER even if the anchor's
+         * self-signed certificate validity window has elapsed; peer-chain
+         * certificates are still checked against sceRtc by tls_verify_peer. */
         int result = wolfSSL_CTX_load_verify_buffer_ex(ctx, der, der_len,
             WOLFSSL_FILETYPE_ASN1, 0, WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY);
         if (result == WOLFSSL_SUCCESS) loaded++;
@@ -229,6 +247,22 @@ int psp_tls_init(void)
     int max_after;
     if (tls_ready) return 0;
     psp_diag_log("TLS_INIT", "wolfSSL PSP backend init begin");
+    {
+        ScePspDateTime rtc_now;
+        time_t rtc_epoch = (time_t)0;
+        int rtc_result = sceRtcGetCurrentClock(&rtc_now, 0);
+        if (rtc_result >= 0) rtc_result = sceRtcCheckValid(&rtc_now);
+        if (rtc_result >= 0) rtc_result = sceRtcGetTime_t(&rtc_now, &rtc_epoch);
+        if (rtc_result >= 0) {
+            psp_diag_log("TLS_CLOCK", "source=sceRtcGetCurrentClock timezone=UTC date=%04d-%02d-%02dT%02d:%02d:%02dZ epoch=%lld",
+                rtc_now.year, rtc_now.month, rtc_now.day,
+                rtc_now.hour, rtc_now.minute, rtc_now.second,
+                (long long)rtc_epoch);
+        } else {
+            psp_diag_log("TLS_CLOCK", "source=sceRtcGetCurrentClock timezone=UTC unavailable result=%d; certificate date checks will fail closed",
+                rtc_result);
+        }
+    }
     if (tls_rng_init() < 0) {
         psp_diag_log("TLS_INIT", "seed initialization failed; HTTPS disabled, HTTP remains available");
         return -1;

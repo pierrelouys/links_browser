@@ -13,10 +13,13 @@
 #define getpid sceKernelGetThreadId
 #endif
 #endif
+#include <time.h>
 extern int links2_tls_seed(unsigned char *out, unsigned int size);
-extern long long links2_tls_time(void);
+/* XTIME follows the standard time_t XTIME(time_t *) contract. The PSP
+ * implementation obtains UTC wall-clock time from sceRtc, not kernel uptime. */
+extern time_t links2_tls_time(time_t *timer);
 #ifndef XTIME
-#define XTIME(t) ((time_t)links2_tls_time())
+#define XTIME(t) links2_tls_time(t)
 #endif
 
 #endif

@@ -9,10 +9,14 @@ ARCHIVE="$ROOT/third_party/sources/wolfssl-$VERSION.tar.gz"
 SRC="$ROOT/third_party/wolfssl-$VERSION"
 LIB="$ROOT/third_party/build/wolfssl/lib/libwolfssl.a"
 OPTS="$ROOT/third_party/build/wolfssl/include/wolfssl/options.h"
+CLOCK_HOOK_MARKER="$ROOT/third_party/build/wolfssl/.links2-clock-hook-version"
+CLOCK_HOOK_VERSION=rtc-utc-xtime-v1
 SHA256=c43a29013d2f1a83e56a5f14030ae37215828753fe89d0ed34449eb50bf6445d
 
-# Reuse a completed build only when its PSP-specific options are present.
+# Reuse only a completed build made with this exact XTIME hook version and PSP options.
 if [ -f "$LIB" ] && [ -f "$OPTS" ] && \
+   [ -f "$CLOCK_HOOK_MARKER" ] && \
+   [ "$(cat "$CLOCK_HOOK_MARKER")" = "$CLOCK_HOOK_VERSION" ] && \
    grep -q '^#define CUSTOM_RAND_GENERATE_SEED links2_tls_seed' "$OPTS" && \
    grep -q '^#define NO_FILESYSTEM' "$OPTS" && \
    grep -q '^#define SINGLE_THREADED' "$OPTS" && \
@@ -60,3 +64,4 @@ if [ ! -f "$SRC/CMakeLists.txt" ]; then
 fi
 
 "$ROOT/tools/build-wolfssl"
+printf '%s\n' "$CLOCK_HOOK_VERSION" > "$CLOCK_HOOK_MARKER"

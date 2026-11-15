@@ -36,20 +36,30 @@ your PSP environment.
 See [TLS.md](TLS.md) for the backend choice, date policy, seed hook and
 dependency details. [MILESTONE-3.md](MILESTONE-3.md) records modern-site
 User-Agent/ALPN compatibility changes and the next validation targets.
-Runtime diagnostics are written to `links2.log` beside the EBOOT launch
-directory. TLS/network startup and the individual Links initialization steps
-are printed to the PSP debug screen before the browser renderer starts.
+Runtime diagnostics, including three-second PSP RAM samples, are written to
+`links2.log` beside the EBOOT launch directory. TLS/network startup and the
+individual Links initialization steps are printed to the PSP debug screen
+before the browser renderer starts.
 
 On PSP, an unset (or old default PSP) `fake_useragent` uses a reduced Chrome 158
 mobile User-Agent to avoid 2007-browser compatibility gates. This is only a
 server-side hint: it does not add Chromium's DOM, CSS or JavaScript APIs. A
 custom `fake_useragent` setting still overrides it.
 
-The build produces `EBOOT.PBP` and stages a portable install bundle at
-`dist/Links2/`. Copy its contents to a homebrew directory supported by your PSP
-launcher. The `graphics/` folder is required by Danzeff; `.links/` contains
-Links preferences and a preloaded `bookmarks.html` test set covering HTTPS,
+The build produces both `EBOOT.PBP` and an unencrypted `Links2.prx` for
+PSPLINK, and stages a portable install bundle at `dist/Links2/`. Copy its
+contents to a homebrew directory supported by your PSP launcher. The
+`graphics/` folder is required by Danzeff; `.links/` contains Links
+preferences and a preloaded `bookmarks.html` test set covering HTTPS,
 HTTP, redirects and lightweight pages.
+
+### One-command PSPLINK launch
+
+With PSPLINK already running on the connected PSP, run `./psplink-run.sh`
+(or `make psplink-run`). It builds the app, starts `usbhostfs_pc`, connects
+`pspsh`, launches `./Links2.prx` on the PSP automatically, and leaves an
+interactive PSPLINK shell open. See [PSPLINK.md](PSPLINK.md) for WSL USB
+passthrough and one-time USB permission setup.
 
 The Makefile includes the installed PSPSDK `build.mak`. C sources use GNU89;
 C++ sources use GNU++11. The PSP screen source is compiled with `-DGUSCREEN`,
@@ -59,11 +69,12 @@ third-party library.
 
 ## TLS policy
 
-TLS 1.2 and TLS 1.3 are enabled. Certificate validity dates are ignored because
-the PSP RTC is unreliable; trust-chain signatures, issuer trust and hostname
-verification remain enabled. This is intended for ordinary browsing, not
-sensitive logins. The seed hook is deliberately automatic and lightweight,
-but it is not a cryptographically strong entropy source. See [TLS.md](TLS.md).
+TLS 1.2 and TLS 1.3 are enabled. Peer certificate validity dates are checked
+against UTC from the PSP RTC (`sceRtcGetCurrentClock`); monotonic kernel time
+remains dedicated to TLS elapsed-time timers. Trust-chain signatures, issuer
+trust and hostname verification are also enforced. The seed hook is
+deliberately automatic and lightweight, but it is not a cryptographically
+strong entropy source. See [TLS.md](TLS.md).
 
 ## Validation
 

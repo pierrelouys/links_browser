@@ -2439,12 +2439,13 @@ static void yy_fatal_error( msg )
 char msg[];
 #endif
 	{
-	(void) fprintf( stderr, "%s\n", msg );
 #ifdef PSP
-		pspDebugScreenPrintf("javascr.c: ");
-		wait_for_triangle(msg);
+	/* The PSP compatibility hook records this in links2.log; never put a
+	 * parser-fatal overlay on the browser screen. */
+	wait_for_triangle(msg);
+#else
+	(void) fprintf(stderr, "%s\n", msg);
 #endif
-
 	exit( YY_EXIT_FAILURE );
 	}
 

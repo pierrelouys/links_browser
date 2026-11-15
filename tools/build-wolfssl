@@ -40,8 +40,7 @@ cmake -Wno-dev -S "$SRC" -B "$WORK" \
     -DWOLFSSL_CURVE25519=yes -DWOLFSSL_ED25519=yes \
     -DWOLFSSL_SNI=yes -DWOLFSSL_ALPN=yes -DWOLFSSL_CHACHA=yes -DWOLFSSL_POLY1305=yes \
     -DWARNING_C_FLAGS=-w >/dev/null
-NPROC=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
-cmake --build "$WORK" --parallel "$NPROC"
+cmake --build "$WORK" --parallel "$(nproc)"
 cmake --install "$WORK" >/dev/null
 rm -rf "$WORK"
 

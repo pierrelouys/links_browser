@@ -1,6 +1,8 @@
 #ifndef LINKS2_PSP_TLS_H
 #define LINKS2_PSP_TLS_H
 
+#include <time.h>
+
 /* Links' existing SSL-facing code is kept, but PSP uses wolfSSL's native API
  * and PSP socket callbacks instead of OpenSSL/BSD BIOs. */
 /* Links config.h defines G for its graphics backend. wolfSSL's ECC headers
@@ -56,9 +58,9 @@ void psp_tls_finish(void);
 /* socket_fd is passed by value; wolfSSL keeps it as an opaque session context. */
 SSL *psp_tls_new_client(const char *hostname, int socket_fd);
 
-/* wolfSSL USER_TICKS hooks; only monotonic uptime is used. Certificate date
- * errors are handled independently by the verifier below. */
-long long links2_tls_time(void);
+/* wolfSSL XTIME hook: UTC Unix time from the PSP RTC for X.509 validity
+ * checks. USER_TICKS timeout/ticket hooks below remain monotonic. */
+time_t links2_tls_time(time_t *timer);
 unsigned int LowResTimer(void);
 long long TimeNowInMilliseconds(void);
 
