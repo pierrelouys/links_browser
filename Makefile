@@ -14,12 +14,11 @@ PSP_EBOOT_TITLE = Links2 PSP
 
 PSPSDK = $(shell psp-config --pspsdk-path)
 
-INCDIR = . psp psp/danzeff psp/screen psp/vram
+INCDIR = third_party/build/wolfssl/include . psp psp/danzeff psp/screen psp/vram
 TLS_VERSION = 5.9.4-stable
 TLS_BUILD = third_party/build/wolfssl
 
-CFLAGS = -O2 -G0 -Wall -DPSP -DHAVE_CONFIG_H -DDANZEFF_SCEGU -DHAVE_SSL \
- -I$(TLS_BUILD)/include
+CFLAGS = -O2 -G0 -Wall -DPSP -DHAVE_CONFIG_H -DDANZEFF_SCEGU -DHAVE_SSL
 CXXFLAGS = -std=gnu++11 -fno-exceptions -fno-rtti
 
 LINKS_OBJS = \

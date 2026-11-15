@@ -61,7 +61,7 @@ for tool in make psp-gcc psp-config psp-prxgen psp-fixup-imports; do
 done
 
 say "Building $APP and its EBOOT/PRX outputs"
-make -C "$ROOT" -j"${JOBS:-2}" all
+make -C "$ROOT" -j"$(nproc)" all
 
 BUILT_PRX="$ROOT/$APP.prx"
 BUILT_ELF="$ROOT/$APP.elf"
