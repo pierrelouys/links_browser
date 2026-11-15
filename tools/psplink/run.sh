@@ -1,175 +1,157 @@
 #!/usr/bin/env bash
-# Build Links2 and launch the resulting unencrypted PRX through PSPLINK/USB.
-# The PSP must already be running PSPLINK and waiting for the PC connection.
-set -Eeuo pipefail
+# Build Links2 as a PSPLink-loadable PRX, stage it on host0:/, launch it,
+# and follow the app's links2.log from the PC.
+#
+# Install this file as tools/psplink/run.sh in the Links2 source tree.
+#
+#   tools/psplink/run.sh               build, stage, launch, follow links2.log
+#   tools/psplink/run.sh --build-only  build and stage only
+#   PSPLINK_PORT=10000 JOBS=2 USBHOSTFS_SUDO=0 (environment overrides)
+set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
+APP="Links2"
+MODE="${1:---push}"
 PORT="${PSPLINK_PORT:-10000}"
-USB_ATTACH=1
-SUDO_USB="${USBHOSTFS_SUDO:-0}"
+HOST_DIR="$ROOT/dist/psplink"
+RUNTIME_DIR="$ROOT/dist/Links2"
+APP_LOG="$HOST_DIR/links2.log"
 
 say()  { printf '\033[1;34m[psplink]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
 
-usage() {
-    cat <<USAGE
-Usage: $0 [--port PORT] [--no-usb-attach] [--sudo-usb]
+# WSL2 USB/IP helper; it is already part of tools/psplink/ in this project.
+# shellcheck source=tools/psplink/wsl-usb.sh
+source "$SCRIPT_DIR/wsl-usb.sh"
 
-Build Links2, connect to PSPLINK, launch Links2.prx automatically, then leave
-an interactive pspsh shell open. The PSP must already be running PSPLINK.
+case "$MODE" in
+  --push|--build-only) ;;
+  *) die "Usage: $0 [--push|--build-only]" ;;
+esac
 
-Options:
-  --port PORT       PSPLINK/usbhostfs port (default: 10000; or PSPLINK_PORT)
-  --no-usb-attach   Skip the WSL usbipd attach check (USB already visible)
-  --sudo-usb        Run usbhostfs_pc through sudo (permissions fallback)
-  -h, --help        Show this help
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( PORT >= 1 && PORT <= 65535 )) || die "Invalid PSPLINK_PORT: $PORT"
 
-Examples:
-  ./psplink-run.sh
-  PSPLINK_PORT=10001 ./psplink-run.sh
-USAGE
-}
+# Resolve PSPDEV without requiring the user to export it.
+if [[ -z "${PSPDEV:-}" ]]; then
+  for candidate in "${HOME:-}/pspdev" "/home/${USER:-}/pspdev" "/usr/local/pspdev" "/opt/pspdev"; do
+    if [[ -n "$candidate" && -x "$candidate/bin/psp-gcc" ]]; then
+      PSPDEV="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "${PSPDEV:-}" ]]; then
+  PSP_TOOL="$(command -v psp-gcc || command -v psp-config || true)"
+  if [[ -n "$PSP_TOOL" ]]; then
+    PSPDEV="$(cd -- "$(dirname -- "$PSP_TOOL")/.." && pwd -P)"
+  fi
+fi
+if [[ -n "${PSPDEV:-}" && -d "$PSPDEV" ]]; then
+  PSPDEV="$(cd -- "$PSPDEV" && pwd -P)"
+  export PSPDEV
+  export PATH="$PSPDEV/bin:$PATH"
+else
+  die "Could not find PSPDEV. Looked for \$HOME/pspdev, /home/\$USER/pspdev, /usr/local/pspdev and /opt/pspdev. Set PSPDEV explicitly if installed elsewhere."
+fi
 
-while (($#)); do
-    case "$1" in
-        --port)
-            (($# >= 2)) || die "--port requires a value"
-            PORT="$2"
-            shift 2
-            ;;
-        --no-usb-attach)
-            USB_ATTACH=0
-            shift
-            ;;
-        --sudo-usb)
-            SUDO_USB=1
-            shift
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            die "Unknown option: $1 (use --help)"
-            ;;
-    esac
+for tool in make psp-gcc psp-config psp-prxgen psp-fixup-imports; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool not found. Check PSPDEV=$PSPDEV and PATH."
 done
 
-[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( PORT >= 1 && PORT <= 65535 )) || die "Invalid TCP port: $PORT"
-command -v nproc >/dev/null 2>&1 || die "nproc is required (install coreutils)."
-command -v make >/dev/null 2>&1 || die "make is required."
-command -v timeout >/dev/null 2>&1 || die "timeout is required (install coreutils)."
+say "Building $APP and its EBOOT/PRX outputs"
+make -C "$ROOT" -j"${JOBS:-2}" all
 
-# Locate PSPDEV and ensure its host-side tools are discoverable.
-if [[ -z "${PSPDEV:-}" ]]; then
-    for candidate in "${HOME:-}/pspdev" "/usr/local/pspdev" "/opt/pspdev"; do
-        if [[ -x "$candidate/bin/usbhostfs_pc" && -x "$candidate/bin/pspsh" ]]; then
-            PSPDEV="$candidate"
-            break
-        fi
-    done
-fi
-if [[ -n "${PSPDEV:-}" && -d "$PSPDEV/bin" ]]; then
-    export PSPDEV
-    export PATH="$PSPDEV/bin:$PATH"
+BUILT_PRX="$ROOT/$APP.prx"
+BUILT_ELF="$ROOT/$APP.elf"
+[[ -s "$BUILT_PRX" ]] || die "$BUILT_PRX was not produced. Check the PSPSDK build output above."
+[[ -d "$RUNTIME_DIR" ]] || die "Runtime asset directory $RUNTIME_DIR was not produced by 'make all'."
+
+# host0:/ maps to HOST_DIR. Copy the built runtime tree without overwriting
+# existing .links settings/bookmarks or diagnostic logs from previous runs.
+mkdir -p "$HOST_DIR"
+cp -an "$RUNTIME_DIR/." "$HOST_DIR/"
+cp "$BUILT_PRX" "$HOST_DIR/$APP.prx"
+# Keep the unstripped ELF beside the PRX for symbolizing PSPLink crash dumps.
+if [[ -s "$BUILT_ELF" ]]; then cp "$BUILT_ELF" "$HOST_DIR/$APP.elf"; fi
+mkdir -p "$HOST_DIR/cache" "$HOST_DIR/.links" "$HOST_DIR/graphics"
+
+say "Staged $HOST_DIR (host0:/):"
+ls -lh "$HOST_DIR/$APP.prx"
+if [[ -s "$HOST_DIR/$APP.elf" ]]; then ls -lh "$HOST_DIR/$APP.elf"; fi
+
+if [[ "$MODE" == "--build-only" ]]; then
+  say "Build-only requested; staged output is $HOST_DIR"
+  exit 0
 fi
 
 USBHOSTFS="$(command -v usbhostfs_pc || true)"
 PSPSH="$(command -v pspsh || true)"
-[[ -n "$USBHOSTFS" ]] || die "usbhostfs_pc not found. Install the PSPDEV PSPLINK PC tools or add \$PSPDEV/bin to PATH."
-[[ -n "$PSPSH" ]] || die "pspsh not found. Install the PSPDEV PSPLINK PC tools or add \$PSPDEV/bin to PATH."
+[[ -n "$USBHOSTFS" ]] || die "usbhostfs_pc not found in PSPDEV/bin or PATH."
+[[ -n "$PSPSH" ]] || die "pspsh not found in PSPDEV/bin or PATH."
+command -v timeout >/dev/null 2>&1 || die "timeout command not found."
+command -v tail >/dev/null 2>&1 || die "tail command not found."
 
-# Build both the normal EBOOT and the unencrypted PRX PSPLINK loads.
-say "Building Links2 with $(nproc) parallel jobs..."
-make -C "$ROOT" -j"$(nproc)" all
-PRX_PATH="$ROOT/Links2.prx"
-[[ -s "$PRX_PATH" ]] || die "Build finished but $PRX_PATH was not produced. Check BUILD_PRX=1 in the Makefile and the PSPSDK output above."
+# On WSL2, attach the PSP from Windows through usbipd-win before usbhostfs.
+if is_wsl; then ensure_wsl_psp_attached; fi
 
-# WSL2 USB/IP attachment. The PowerShell helper only asks for UAC on the
-# first-ever bind; later attaches are unelevated and persistent binding lasts
-# across Windows reboots.
-if (( USB_ATTACH )); then
-    # shellcheck source=tools/psplink/wsl-usb.sh
-    source "$SCRIPT_DIR/wsl-usb.sh"
-    if is_wsl; then
-        ensure_wsl_psp_attached
-    else
-        say "Not running under WSL; skipping Windows usbipd attach."
-    fi
-fi
+HOSTFS_LOG="$HOST_DIR/usbhostfs.log"
+# psp_diag_init() opens links2.log with TRUNC at app startup, so follow from
+# line 1 rather than using an append-only log offset from an earlier run.
+touch "$APP_LOG"
+: > "$APP_LOG"
 
 SUDO=()
-if [[ "$SUDO_USB" == "1" || "$SUDO_USB" == "true" || "$SUDO_USB" == "yes" ]]; then
-    command -v sudo >/dev/null 2>&1 || die "--sudo-usb requested but sudo is not installed."
-    sudo -v
-    SUDO=(sudo)
-elif [[ "$SUDO_USB" != "0" && "$SUDO_USB" != "false" && "$SUDO_USB" != "no" ]]; then
-    die "USBHOSTFS_SUDO must be 0 or 1 (default is 0; use --sudo-usb if device permissions require it)."
+if [[ "$(uname -s)" == Linux && "${EUID:-$(id -u)}" -ne 0 && "${USBHOSTFS_SUDO:-1}" != 0 ]]; then
+  command -v sudo >/dev/null 2>&1 || die "sudo is needed for USB access (or set USBHOSTFS_SUDO=0 when udev permissions allow it)."
+  sudo -v
+  SUDO=(sudo)
 fi
 
-HOSTFS_LOG="${TMPDIR:-/tmp}/psplink-usbhostfs-${PORT}-$$.log"
-HOSTFS_PID=""
-cleanup() {
-    local status=$?
-    trap - EXIT INT TERM
-    if [[ -n "$HOSTFS_PID" ]] && kill -0 "$HOSTFS_PID" 2>/dev/null; then
-        say "Stopping usbhostfs_pc..."
-        kill "$HOSTFS_PID" 2>/dev/null || true
-        wait "$HOSTFS_PID" 2>/dev/null || true
-    fi
-    rm -f -- "$HOSTFS_LOG"
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-say "PSP host mapping: host0:/ -> $ROOT"
-if ((${#SUDO[@]})); then
-    say "Starting usbhostfs_pc on port $PORT with sudo..."
-else
-    say "Starting usbhostfs_pc on port $PORT without sudo..."
-fi
-(
-    cd -- "$ROOT"
-    exec "${SUDO[@]}" "$USBHOSTFS" -v -b "$PORT"
-) >"$HOSTFS_LOG" 2>&1 &
+say "Starting usbhostfs_pc on port $PORT (host0:/ = $HOST_DIR)"
+( cd "$HOST_DIR" && exec "${SUDO[@]}" "$USBHOSTFS" -v -b "$PORT" ) >"$HOSTFS_LOG" 2>&1 &
 HOSTFS_PID=$!
+LOG_TAIL_PID=""
+cleanup() {
+  if [[ -n "$LOG_TAIL_PID" ]]; then
+    kill "$LOG_TAIL_PID" 2>/dev/null || true
+    wait "$LOG_TAIL_PID" 2>/dev/null || true
+  fi
+  kill "$HOSTFS_PID" 2>/dev/null || true
+  wait "$HOSTFS_PID" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
 
-say "Waiting for PSPLINK on the PSP..."
+say "Waiting for PSPLink on port $PORT; start PSPLink on the PSP and connect USB."
 CONNECTED=0
-for ((attempt = 1; attempt <= 60; attempt++)); do
-    if ! kill -0 "$HOSTFS_PID" 2>/dev/null; then
-        cat "$HOSTFS_LOG" >&2 || true
-        die "usbhostfs_pc exited before PSPLINK connected."
-    fi
-    if timeout 2 "$PSPSH" -p "$PORT" -e "modlist" >/dev/null 2>&1; then
-        CONNECTED=1
-        break
-    fi
-    sleep 1
-done
-if (( ! CONNECTED )); then
+for _ in $(seq 1 60); do
+  if ! kill -0 "$HOSTFS_PID" 2>/dev/null; then
     cat "$HOSTFS_LOG" >&2 || true
-    if grep -qiE 'permission denied|access denied|LIBUSB_ERROR_ACCESS|could not open.*device' "$HOSTFS_LOG"; then
-        die "USB access was denied. Install the one-time udev rule with 'sudo $ROOT/tools/psplink/install-udev-rule.sh', reconnect the PSP, and rerun. As a temporary workaround, use --sudo-usb."
-    fi
-    die "PSPLINK did not answer on port $PORT. Make sure the PSP is running PSPLINK, its USB cable is connected, and WSL USB passthrough is active."
-fi
+    die "usbhostfs_pc exited before PSPLink connected."
+  fi
+  if timeout 3 "$PSPSH" -p "$PORT" -e "modlist" >/dev/null 2>&1; then
+    CONNECTED=1
+    break
+  fi
+  sleep 1
+done
+[[ "$CONNECTED" == 1 ]] || {
+  cat "$HOSTFS_LOG" >&2 || true
+  die "PSPLink did not answer on port $PORT. Check USB passthrough and the PSPLink app."
+}
 
-say "Connected. Launching $PRX_PATH on the PSP..."
-set +e
-LOAD_OUTPUT="$(timeout 45 "$PSPSH" -p "$PORT" -e "./Links2.prx" 2>&1)"
-LOAD_STATUS=$?
-set -e
+say "Loading $APP PRX through PSPLink: host0:/$APP.prx"
+LOAD_OUTPUT="$("$PSPSH" -p "$PORT" -e "ldstart host0:/$APP.prx" 2>&1 || true)"
 printf '%s\n' "$LOAD_OUTPUT"
-if (( LOAD_STATUS != 0 )) || grep -qiE '(^|[^[:alpha:]])(error|failed|failure)([^[:alpha:]]|$)' <<<"$LOAD_OUTPUT"; then
-    "$PSPSH" -p "$PORT" -e "modlist" 2>&1 || true
-    die "PSPLINK failed to launch Links2.prx (pspsh exit $LOAD_STATUS)."
+if grep -qiE '(^|[^[:alpha:]])(error|fail(ed|ure)?)([^[:alpha:]]|$)' <<<"$LOAD_OUTPUT"; then
+  "$PSPSH" -p "$PORT" -e "modlist" 2>&1 || true
+  die "PSPLink reported a load failure. See the output above."
 fi
 
-say "Links2 launch command sent. Opening the interactive PSPLINK shell."
-say "The PSP should now be running Links2; use the shell for diagnostics or press Ctrl-C to stop the host connection."
-"$PSPSH" -p "$PORT"
+say "$APP launch command sent. The PSP app writes diagnostics to host0:/links2.log."
+say "Runtime files and persistent settings are in $HOST_DIR (.links/, graphics/, cache/)."
+say "Following links2.log below. Leave this terminal open to keep hostfs available."
+tail -n +1 -F "$APP_LOG" &
+LOG_TAIL_PID=$!
+while kill -0 "$HOSTFS_PID" 2>/dev/null; do sleep 1; done
