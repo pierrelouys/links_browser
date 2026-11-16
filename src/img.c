@@ -40,7 +40,7 @@ struct g_object_image *global_goi;
 struct cached_image *global_cimg;
 int end_callback_hit;
 #endif /* #ifdef G */
-int dither_images=1;
+int dither_images=0;
 #ifdef G
 
 /* prototypes */

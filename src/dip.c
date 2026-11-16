@@ -17,7 +17,7 @@
 #endif /* HAVE_MATH_H */
 
 #endif
-int dither_letters=1;
+int dither_letters=0;
 
 double user_gamma=1.0; /* 1.0 for 64 lx. This is the number user directly changes in the menu */
 			  

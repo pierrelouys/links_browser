@@ -54,23 +54,31 @@
  *               +----+----+----+
  */
 
-/* We assume here int holds at least 32 bits */
-#ifdef PSP
-	#ifdef PSP_16BPP
-		static int dither_table[65536], dither_table2[65536], dither_table3[65536];
-		static int *red_table   = dither_table;
-		static int *green_table = dither_table2;
-		static int *blue_table  = dither_table3;
-	#else
-		/* Let's save some memory */
-		static int dither_table[65536];
-		static int *red_table   = dither_table;
-		static int *green_table = dither_table;
-		static int *blue_table  = dither_table;
-	#endif
-#else
-static int red_table[65536],green_table[65536],blue_table[65536];
-#endif
+/* GAMMA TABLES (compact form)
+ *
+ * Historically each colour channel owned a full int[65536] table (256 KB) in
+ * which every entry packed "display index" (bits 16-31) and "real light value"
+ * (bits 0-15). Both halves depend only on the quantised grade (at most 256
+ * distinct values), never on the 16-bit input itself. They are therefore
+ * stored as:
+ *   - one unsigned char grade index per 16-bit input (64 KB), shared between
+ *     channels that have the same bit count and gamma (red and blue on the
+ *     PSP), and
+ *   - one tiny int[256] "entry" array per channel holding the exact packed
+ *     value the old table held for that grade.
+ * Lookup is entry[idx[light]], which yields bit-for-bit the old table value.
+ */
+#define GT_MAX_GRADES 256
+static unsigned char gt_idx_buf[2][65536];	/* two static index tables... */
+static unsigned char *gt_idx_dyn;		/* ...a third only if all gammas differ */
+static int gt_buf_used[2];
+static int gt_built[3];
+static int gt_bits[3];
+static double gt_gamma[3];
+static unsigned char *gt_idx[3] = { gt_idx_buf[0], gt_idx_buf[0], gt_idx_buf[0] };
+static int gt_ent_r[GT_MAX_GRADES], gt_ent_g[GT_MAX_GRADES], gt_ent_b[GT_MAX_GRADES];
+static int *gt_ent[3] = { gt_ent_r, gt_ent_g, gt_ent_b };
+
 /* If we want to represent some 16-bit from-screen-light, it would require certain display input
  * value (0-255 red, 0-255 green, 0-255 blue), possibly not a whole number. [red|green|blue]_table
  * translares 16-bit light to the nearest index (that should be fed into the
@@ -140,11 +148,9 @@ long color_555(int);
 long color_565be(int);
 long color_565(int);
 long color_565_bgr(int);
-void make_8_table(int *, double);
-void make_16_table(int *, int, int, double , int, int);
-void make_red_table(int, int, int, int);
-void make_green_table(int, int, int, int);
-void make_blue_table(int, int, int, int);
+static void make_red_table(int, int, int, int);
+static void make_green_table(int, int, int, int);
+static void make_blue_table(int, int, int, int);
 void make_round_tables(void);
 
 int slow_fpu = -1;
@@ -162,9 +168,9 @@ int slow_fpu = -1;
 		if ((unsigned)rc>65535) rc=rc<0?0:65535;\
 		if ((unsigned)gc>65535) gc=gc<0?0:65535;\
 		if ((unsigned)bc>65535) bc=bc<0?0:65535;\
-		rt=red_table[rc];\
-		gt=green_table[gc];\
-		bt=blue_table[bc];\
+		rt=gt_ent_r[ri[rc]];\
+		gt=gt_ent_g[gi[gc]];\
+		bt=gt_ent_b[bi[bc]];\
 	}\
 	SAVE_CODE\
 	rt=r-(rt&65535);\
@@ -245,6 +251,7 @@ int slow_fpu = -1;
 		unsigned char *outp=out->data;\
 		int *bptr;\
 		int skip=out->skip-SKIP_CODE;\
+		const unsigned char *ri=gt_idx[0],*gi=gt_idx[1],*bi=gt_idx[2];\
 \
 		o=0; /*warning go away */\
 		switch(out->x){\
@@ -279,13 +286,14 @@ int slow_fpu = -1;
 		int rt,gt,bt,o,x,y;\
 		unsigned char *outp=out->data;\
 		int skip=out->skip-SKIP_CODE;\
+		const unsigned char *ri=gt_idx[0],*gi=gt_idx[1],*bi=gt_idx[2];\
 	\
 		o=0; /*warning go away */\
 		for (y=out->y;y;y--){\
 			for (x=out->x;x;x--){\
-				rt=red_table[in[0]];\
-				gt=green_table[in[1]];\
-				bt=blue_table[in[2]];\
+				rt=gt_ent_r[ri[in[0]]];\
+				gt=gt_ent_g[gi[in[1]]];\
+				bt=gt_ent_b[bi[in[2]]];\
 				in+=3;\
 				SAVE_CODE\
 			}\
@@ -780,138 +788,170 @@ long (*get_color_fn(int depth))(int rgb)
 	}
 }
 
-void make_8_table(int *table, double gamma)
+/* GT-BEGIN (extracted verbatim by the host-side equivalence test) */
+
+/* Quantised display grade (0..grades) for a 16-bit light value. This is the
+ * exact expression the old per-entry table builder used. When 8-bit gamma
+ * correction is selected (gamma_bits==0) only every 256th input is sampled,
+ * as before. */
+static int gt_grade(int j, int grades, double rev_gamma, int coarse)
 {
-	int i,light0;
-	double light;
-	
-	for (i=0;i<256;i++){
-		light=pow((double)i/255,gamma);
-		/* Long live the Nipkow Disk */
-		light0=65535*light;
-		if (light0<0) light0=0;
-		if (light0>65535) light0=65535;
-		table[i]=light0;
+	const double t=((double)1)/65535;
+	double voltage;
+
+	if (coarse) j&=~255;
+	voltage=pow(j*t,rev_gamma);
+	return (int)(voltage*grades+.5);
+}
+
+/* Packed table value for one grade: index in bits 16-31, real light value in
+ * bits 0-15 (see the comment above red_table's old definition). */
+static int gt_entry(int grade, int grades, int pos, double gamma, int dump_t2c,
+	int bigendian)
+{
+	int light_val, last_content;
+	double voltage;
+
+	/* Find nearest voltage to this voltage. Finding nearest voltage, not
+	 * nearest photon flux ensures the dithered pixels will be perceived to be
+	 * near. */
+	voltage=(double)grade/grades;
+	light_val=pow(voltage,gamma)*65535+0.5;
+	/* Find out what photon flux this index represents */
+
+	if (light_val<0) light_val=0;
+	if (light_val>65535) light_val=65535;
+	/* Clip photon flux for safety */
+
+#ifdef t2c
+	if (dump_t2c){
+		t2c sh;
+		int val=grade<<pos;
+
+		if (bigendian) {
+			((unsigned char *)&sh)[0]=val & 0xff;
+			((unsigned char *)&sh)[1]=val>>8;
+		}else{
+			((unsigned char *)&sh)[1]=val;
+			((unsigned char *)&sh)[0]=val>>8;
+		}
+		last_content=light_val|(sh<<16U);
+	}else{
+#endif /* #ifdef t2c */
+		if (bigendian) {
+			int val, val2;
+			val = grade<<pos;
+			val2 = (val>>8) | ((val&0xff)<<8);
+			last_content=light_val|(val2<<16U);
+		}else{
+			last_content=light_val|(grade<<(pos+16U));
+		}
+#ifdef t2c
 	}
+#endif /* #ifdef t2c */
+	return last_content;
+}
+
+/* Fill idx[0..65535] with gt_grade(j). gt_grade is non-decreasing in j, so
+ * instead of one pow() per input we binary-search the (at most 255) grade
+ * boundaries: ~16 pow() calls per boundary instead of 65536 in total. */
+static void gt_fill_idx(unsigned char *idx, int bits, double gamma)
+{
+	int grades=(1<<bits)-1;
+	double rev_gamma=1/gamma;
+	int coarse=(gamma_bits!=2)?!gamma_bits:0;
+	int g, j, lo, hi, start=0, next;
+
+	for (g=1; g<=grades+1; g++){
+		if (g>grades) next=65536;
+		else{
+			lo=start; hi=65536;
+			while (lo<hi){
+				int mid=(lo+hi)>>1;
+				if (gt_grade(mid,grades,rev_gamma,coarse)>=g) hi=mid;
+				else lo=mid+1;
+			}
+			next=lo;
+		}
+		for (j=start; j<next; j++) idx[j]=(unsigned char)(g-1);
+		start=next;
+	}
+}
+
+/* Forget all tables built so far. Called at the start of init_dither(). */
+static void gt_reset(void)
+{
+	int c;
+
+	for (c=0; c<3; c++) gt_built[c]=0;
+	gt_buf_used[0]=gt_buf_used[1]=0;
+	if (gt_idx_dyn){
+		mem_free(gt_idx_dyn);
+		gt_idx_dyn=NULL;
+	}
+}
+
+static unsigned char *gt_alloc_idx(void)
+{
+	if (!gt_buf_used[0]){ gt_buf_used[0]=1; return gt_idx_buf[0]; }
+	if (!gt_buf_used[1]){ gt_buf_used[1]=1; return gt_idx_buf[1]; }
+	if (!gt_idx_dyn) gt_idx_dyn=(unsigned char *)mem_alloc(65536);
+	return gt_idx_dyn;	/* may be NULL on OOM; caller handles it */
 }
 
 /* Gamma says that light=electricity raised to gamma */
 /* dump_t2c means memory organization defined in comment for
  * red_table on the top of dither.c */
 /* dump_t2c is taken into account only if t2c is defined. */
-void make_16_table(int *table, int bits, int pos,double gamma, int dump_t2c,
-	int bigendian)
+static void make_channel_table(int c, int bits, int pos, double gamma,
+	int dump_t2c, int bigendian)
 {
-	int j,light_val,grades=(1<<bits)-1,grade;
-	double voltage;
-	double rev_gamma=1/gamma;
-	const double t=((double)1)/65535;
-	int last_grade, last_content;
-	ttime start_time = get_time();
-	int sample_state = 0;
-	int x_slow_fpu = slow_fpu;
-	if (gamma_bits != 2) x_slow_fpu = !gamma_bits;
+	int grades=(1<<bits)-1, g, d;
+	unsigned char *idx=NULL;
 
-	repeat_loop:
-	last_grade=-1;
-	last_content=0;
+	if (bits<1 || bits>8) internal("make_channel_table: bad bit count");
 
-	for (j=0;j<65536;j++){
-		if (x_slow_fpu) {
-			if (x_slow_fpu == 1) {
-				if (j & 255) {
-					table[j] = last_content;
-					continue;
-				}
-			} else {
-				if (!(j & (j - 1))) {
-					ttime now = get_time();
-					if (!sample_state) {
-						if (now != start_time) start_time = now, sample_state = 1;
-					} else {
-						if (now - start_time > SLOW_FPU_DETECT_THRESHOLD && (now - start_time) * 65536 / j > SLOW_FPU_MAX_STARTUP / 3) {
-							x_slow_fpu = 1;
-							goto repeat_loop;
-						}
-					}
-				}
-			}
+	for (g=0; g<=grades; g++)
+		gt_ent[c][g]=gt_entry(g,grades,pos,gamma,dump_t2c,bigendian);
+
+	/* Share the index table with an already built channel that quantises
+	 * identically (same bit count and gamma). */
+	for (d=0; d<3; d++)
+		if (d!=c && gt_built[d] && gt_bits[d]==bits && gt_gamma[d]==gamma){
+			idx=gt_idx[d];
+			break;
 		}
-		voltage=pow(j*t,rev_gamma);
-		/* Determine which monitor input voltage is equivalent
-		 * to said photon flux level
-		 */
-
-		grade=voltage*grades+.5;
-		if (grade==last_grade){
-			table[j]=last_content;
-			continue;
+	if (!idx){
+		idx=gt_alloc_idx();
+		if (idx) gt_fill_idx(idx,bits,gamma);
+		else{
+			/* Out of memory for a third distinct table: reuse another
+			 * channel's index rather than fail (colours slightly off). */
+			idx=gt_idx[c==0?1:0];
 		}
-		last_grade=grade;
-		voltage=(double)grade/grades;
-		/* Find nearest voltage to this voltage. Finding nearest voltage, not
-		 * nearest photon flux ensures the dithered pixels will be perceived to be
-		 * near. The voltage input into the monitor was intentionally chosen by
-		 * generations of television engineers to roughly comply with eye's
-		 * response, thus minimizing and unifying noise impact on transmitted
-		 * signal. This is only marginal enhancement however it sounds
-		 * kool ;-) (and is kool)
-		 */
-		 
-		light_val=pow(voltage,gamma)*65535+0.5;
-		/* Find out what photon flux this index represents */
-
-		if (light_val<0) light_val=0;
-		if (light_val>65535) light_val=65535;
-		/* Clip photon flux for safety */
-
-#ifdef t2c
-		if (dump_t2c){
-			t2c sh;
-			int val=grade<<pos;
-
-			if (bigendian) {
-				((unsigned char *)&sh)[0]=val & 0xff;
-				((unsigned char *)&sh)[1]=val>>8;
-			}else{
-				((unsigned char *)&sh)[1]=val;
-				((unsigned char *)&sh)[0]=val>>8;
-			}
-			last_content=light_val|(sh<<16U);	
-		}else{
-#endif /* #ifdef t2c */
-			if (bigendian) {
-				int val, val2;
-				val = grade<<pos;
-				val2 = (val>>8) | ((val&0xff)<<8);
-				last_content=light_val|(val2<<16U);
-			}else{
-				last_content=light_val|(grade<<(pos+16U));
-			}
-#ifdef t2c
-		}
-#endif /* #ifdef t2c */
-		table[j]=last_content;
-		/* Save index and photon flux. */
 	}
-	if (x_slow_fpu == -1) slow_fpu = 0;	/* if loop passed once without
-		detecting slow fpu, always assume fast FPU */
-	if (gamma_bits == 2 && x_slow_fpu == 1) slow_fpu = 1;
+	gt_idx[c]=idx;
+	gt_bits[c]=bits;
+	gt_gamma[c]=gamma;
+	gt_built[c]=1;
+	if (slow_fpu==-1) slow_fpu=0;
 }
 
-void make_red_table(int bits, int pos, int dump_t2c, int be)
+/* GT-END */
+
+static void make_red_table(int bits, int pos, int dump_t2c, int be)
 {
-	make_16_table(red_table,bits,pos,display_red_gamma,dump_t2c, be);
+	make_channel_table(0,bits,pos,display_red_gamma,dump_t2c, be);
 }
 
-void make_green_table(int bits, int pos, int dump_t2c, int be)
+static void make_green_table(int bits, int pos, int dump_t2c, int be)
 {
-	make_16_table(green_table,bits,pos,display_green_gamma,dump_t2c, be);
+	make_channel_table(1,bits,pos,display_green_gamma,dump_t2c, be);
 }
 
-void make_blue_table(int bits, int pos,int dump_t2c, int be)
+static void make_blue_table(int bits, int pos,int dump_t2c, int be)
 {
-	make_16_table(blue_table,bits,pos,display_blue_gamma, dump_t2c, be);
+	make_channel_table(2,bits,pos,display_blue_gamma, dump_t2c, be);
 }
 
 void dither(unsigned short *in, struct bitmap *out)
@@ -949,9 +989,9 @@ void make_round_tables(void)
 	for (a=0;a<256;a++){
 		/* a is sRGB coordinate */
 		v=apply_gamma_single_8_to_16(a,user_gamma/sRGB_gamma);
-		round_red_table[a]=red_table[v];
-		round_green_table[a]=green_table[v];
-		round_blue_table[a]=blue_table[v];
+		round_red_table[a]=gt_ent_r[gt_idx[0][v]];
+		round_green_table[a]=gt_ent_g[gt_idx[1][v]];
+		round_blue_table[a]=gt_ent_b[gt_idx[2][v]];
 	}
 
 }
@@ -959,11 +999,9 @@ void make_round_tables(void)
 /* Also makes up the dithering tables.
  * You may call it twice - it doesn't leak any memory.
  */
-void _save_tables();
-void _load_tables();
-
 void init_dither(int depth)
 {
+	gt_reset();
 	switch(depth){
 		case 33:
 		/* 4bpp, 1Bpp */
@@ -1002,9 +1040,6 @@ void init_dither(int depth)
 		break;
 
 		case 131:
-		//red_table   = dither_table3;
-		//static int *green_table = dither_table2;
-		//blue_table  = dither_table;
 		make_blue_table(5,11,1,0);
 		make_green_table(6,5,1,0);
 		make_red_table(5,0,1,0);
@@ -1072,13 +1107,9 @@ void init_dither(int depth)
 		 * Even this is dithered!
 		 * B G R 0
 		 */
-#ifdef PSP
-		_load_tables();
-#else
 		make_red_table(8,0,0,0);
 		make_green_table(8,0,0,0);
 		make_blue_table(8,0,0,0);
-#endif
 		dither_fn_internal=dither_196;
 		round_fn=round_196;
 		break;
@@ -1103,72 +1134,6 @@ pixel memory organisation");
 	}
 
 	make_round_tables();
-}
-
-void _save_tables()
-{
-	int ret;
-	FILE *fp = NULL;
-	int table_size;
-	
-	errno = 0;
-	fp = fopen("dithertable.bin", "w");
-	
-	if (fp != NULL)
-	{
-		ret = fwrite(dither_table, sizeof(int), 65536, fp);
-		
-		fclose(fp);
-		
-		if (ret == 65536)
-		{
-			psp_diag_log("DITHER", "tables saved");
-		}
-		else
-		{
-			psp_diag_log("DITHER", "table write failed count=%d", ret);
-			wait_for_triangle("error writing dither tables.");
-		}
-	}
-	else
-	{
-		psp_diag_log("DITHER", "table open for write failed errno=%d", errno);
-		wait_for_triangle("error opening file to write dither tables.");
-	}
-}
-
-void _load_tables()
-{
-	int ret;
-	FILE *fp = NULL;
-	int table_size;
-	
-	errno = 0;
-	fp = fopen("dithertable.bin", "r");
-	
-	if (fp != NULL)
-	{
-		ret = fread(dither_table, sizeof(int), 65536, fp);
-		
-		fclose(fp);
-		
-		if (ret == 65536)
-		{
-			psp_diag_log("DITHER", "tables loaded from disk");
-		}
-		else
-		{
-			psp_diag_log("DITHER", "table read failed count=%d", ret);
-			wait_for_triangle("error reading dither tables.");
-		}
-	}
-	else
-	{
-		psp_diag_log("DITHER", "table file missing; generating");
-		make_red_table(8,0,0,0);
-		_save_tables();
-		//wait_for_triangle("error opening file to read dither tables.");
-	}
 }
 
 /* Input is in sRGB space (unrounded, i. e. directly from HTML)

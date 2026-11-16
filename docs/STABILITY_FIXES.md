@@ -18,7 +18,7 @@ Based on `links2.log` from a ~4 minute BBC/GitHub session. Not yet tested on har
 - Error messages: TLS failures now report certificate name mismatch, untrusted CA, expired/not-yet-valid certificate (check the PSP clock), protocol mismatch, or peer close; network errors (buffers exhausted, refused, reset, timeout, unreachable, lost socket) have readable text.
 
 ## Layout
-Sources are in `src/`, documentation in `docs/`. `third_party/` (wolfSSL archive), `tools/`, runtime data (`graphics/`, `.links/`, `*.cfg`, `dithertable.bin`) and build scripts stay at the root.
+Sources are in `src/`, documentation in `docs/`. `third_party/` (wolfSSL archive), `tools/`, runtime data (`graphics/`, `.links/`, `*.cfg`) and build scripts stay at the root.
 
 ## Round 2 (from the r3 log; this is build r4)
 - **First connection failing:** the first TLS step on a fresh socket could end in wolfSSL `-308` (socket error). The recv/send callbacks turned errno values that only mean "not ready yet" (ENOTCONN, EINPROGRESS, EALREADY, ENOBUFS, 0/stale errno) into hard errors, and the errno that would have shown the exact value was hidden by the log filter. Now those are retried, errno is cross-checked with `sceNetInetGetErrno()`, real failures log under the always-on `TLS_ERR` tag, and a handshake that still dies on a socket error is retried transparently on a new socket (bounded by `max_tries`) instead of surfacing an error.

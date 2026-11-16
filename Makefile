@@ -105,7 +105,6 @@ dist: EBOOT.PBP
 	cp graphics/*.png dist/Links2/graphics/
 	cp links.cfg html.cfg dist/Links2/.links/
 	cp .links/bookmarks.html dist/Links2/.links/bookmarks.html
-	cp dithertable.bin dist/Links2/
 	mkdir -p dist/Links2/docs
 	cp docs/README.md docs/CONTROLS.md docs/TLS.md docs/PSPLINK.md docs/MILESTONE-2.md docs/MILESTONE-3.md docs/NETWORK_RECOVERY.md dist/Links2/docs/
 
