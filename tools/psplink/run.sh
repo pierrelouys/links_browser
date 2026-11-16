@@ -72,6 +72,9 @@ BUILT_ELF="$ROOT/$APP.elf"
 # existing .links settings/bookmarks or diagnostic logs from previous runs.
 mkdir -p "$HOST_DIR"
 cp -an "$RUNTIME_DIR/." "$HOST_DIR/"
+# The font asset is a managed runtime resource, not a user preference; always
+# refresh it even though cp -an preserves existing .links settings/bookmarks.
+cp -f "$RUNTIME_DIR/.links/font_data.bin" "$HOST_DIR/.links/font_data.bin"
 cp "$BUILT_PRX" "$HOST_DIR/$APP.prx"
 # Keep the unstripped ELF beside the PRX for symbolizing PSPLink crash dumps.
 if [[ -s "$BUILT_ELF" ]]; then cp "$BUILT_ELF" "$HOST_DIR/$APP.elf"; fi

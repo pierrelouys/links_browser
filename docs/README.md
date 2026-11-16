@@ -50,8 +50,10 @@ The build produces both `EBOOT.PBP` and an unencrypted `Links2.prx` for
 PSPLINK, and stages a portable install bundle at `dist/Links2/`. Copy its
 contents to a homebrew directory supported by your PSP launcher. The
 `graphics/` folder is required by Danzeff; `.links/` contains Links
-preferences and a preloaded `bookmarks.html` test set covering HTTPS,
-HTTP, redirects and lightweight pages.
+preferences, the preloaded `bookmarks.html` test set covering HTTPS, HTTP,
+redirects and lightweight pages, and the required `font_data.bin` asset. The
+font asset is read one glyph at a time rather than embedded in the executable,
+so keep it in `.links/` when installing or updating the browser.
 
 ### One-command PSPLINK launch
 

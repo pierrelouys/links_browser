@@ -1330,14 +1330,55 @@ unsigned short apply_gamma_single_16_to_16(unsigned short input, float gamma)
 	return retval;
 }
 
-/* Points to the next unread byte from png data block */
-extern unsigned char font_data[];
+/* Compiled-in font lookup metadata; glyph image bytes are external. */
 extern struct letter letter_data[];
 extern struct font font_table[];
 extern int n_fonts; /* Number of fonts. font number 0 is system_font (it's
 		     * images are in system_font/ directory) and is used
 		     * for special purpose.
 		     */
+
+/* The compressed glyph PNGs live outside the executable. Keep the file open
+ * after the first glyph request, but only read one glyph into RAM at a time.
+ */
+static FILE *font_data_file;
+static int font_data_failed;
+
+static unsigned char *read_font_data(int offset, int length)
+{
+	unsigned char *data;
+
+	if (font_data_failed || offset < 0 || length <= 0) return NULL;
+	if (!font_data_file) {
+		font_data_file = fopen("./.links/font_data.bin", "rb");
+		if (!font_data_file) {
+			font_data_failed = 1;
+			error((unsigned char *)"Unable to open .links/font_data.bin; bundled fonts are unavailable.");
+			return NULL;
+		}
+		/* Avoid a persistent stdio buffer; glyph reads are already bounded. */
+		setvbuf(font_data_file, NULL, _IONBF, 0);
+	}
+
+	if (fseek(font_data_file, (long)offset, SEEK_SET)) {
+		error((unsigned char *)"Unable to seek in .links/font_data.bin (offset %d).", offset);
+		font_data_failed = 1;
+		fclose(font_data_file);
+		font_data_file = NULL;
+		return NULL;
+	}
+
+	data = mem_alloc((size_t)length);
+	if (fread(data, 1, (size_t)length, font_data_file) != (size_t)length) {
+		mem_free(data);
+		error((unsigned char *)"Unable to read glyph data from .links/font_data.bin (offset %d, length %d).", offset, length);
+		font_data_failed = 1;
+		fclose(font_data_file);
+		font_data_file = NULL;
+		return NULL;
+	}
+	return data;
+}
 
 /* Returns a pointer to a structure describing the letter found or NULL
  * if the letter is not found. Tries all possibilities in the style table
@@ -1588,11 +1629,21 @@ struct font_cache_entry *supply_color_cache_entry (struct graphics_driver
 
 	found=lru_lookup(&font_cache, &template, letter->bw_list);
 	if (!found){
+		unsigned char *glyph_data;
 		found=mem_alloc(sizeof(*found));
 		found->bitmap.y=style->height;
-		load_scaled_char(&(found->bitmap.data),&(found->bitmap.x),
-			found->bitmap.y, font_data+letter->begin,
-			letter->length, style);
+		glyph_data=read_font_data(letter->begin, letter->length);
+		if (glyph_data){
+			load_scaled_char(&(found->bitmap.data),&(found->bitmap.x),
+				found->bitmap.y, glyph_data, letter->length, style);
+			mem_free(glyph_data);
+		}else{
+			/* Keep rendering safely if the external font asset is missing. */
+			found->bitmap.x=style->mono_space>=0 ?
+				compute_width(style->mono_space, style->mono_height, style->height) : 1;
+			if (display_optimize) found->bitmap.x*=3;
+			found->bitmap.data=mem_calloc((size_t)found->bitmap.x * found->bitmap.y);
+		}
 		do_free=1;
 	}
 	new=mem_alloc(sizeof(*new));
@@ -1939,6 +1990,11 @@ void init_dip(void)
 void shutdown_dip(void)
 {
 	destroy_font_cache();
+	if (font_data_file){
+		fclose(font_data_file);
+		font_data_file=NULL;
+	}
+	font_data_failed=0;
 }
 
 void recode_font_name(unsigned char **name)

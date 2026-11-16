@@ -19,6 +19,8 @@ TLS_VERSION = 5.9.4-stable
 TLS_BUILD = third_party/build/wolfssl
 
 CFLAGS = -O2 -G0 -Wall -DPSP -DHAVE_CONFIG_H -DDANZEFF_SCEGU -DHAVE_SSL
+# Separate code/data sections so the linker can discard unreachable pieces.
+CFLAGS += -ffunction-sections -fdata-sections
 
 # `make DIAG_VERBOSE=1` keeps the high-frequency diagnostic tags (per-input
 # sample, per-poll, slow-callback records) in links2.log.
@@ -95,6 +97,10 @@ src/http.o src/jsint.o: src/psp_browser_compat.h
 
 $(TARGET).elf: | tls-check
 
+# Drop unused function/data sections from the final PRX/ELF. Keep PSPSDK's
+# default PRX export table as a GC root; it is not referenced by app code.
+LDFLAGS += -Wl,--gc-sections -Wl,--undefined=__library_exports
+
 ifeq ($(LINK_VERBOSE),1)
 LDFLAGS += -v
 endif
@@ -105,6 +111,7 @@ dist: EBOOT.PBP
 	cp graphics/*.png dist/Links2/graphics/
 	cp links.cfg html.cfg dist/Links2/.links/
 	cp .links/bookmarks.html dist/Links2/.links/bookmarks.html
+	cp .links/font_data.bin dist/Links2/.links/font_data.bin
 	mkdir -p dist/Links2/docs
 	cp docs/README.md docs/CONTROLS.md docs/TLS.md docs/PSPLINK.md docs/MILESTONE-2.md docs/MILESTONE-3.md docs/NETWORK_RECOVERY.md dist/Links2/docs/
 
