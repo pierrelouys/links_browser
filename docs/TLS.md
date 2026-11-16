@@ -27,10 +27,13 @@ zero-serial parsing.
 
 ## Date and trust policy
 
-The browser embeds 119 public root certificates from the `certifi` Mozilla-root
-bundle dated **20 May 2026**. They are stored as DER, not PEM, and loaded once
-into one shared wolfSSL context. This avoids a filesystem dependency and avoids
-re-parsing the roots for every connection.
+The browser ships 119 public root certificates from the `certifi` Mozilla-root
+bundle dated **20 May 2026** in `.links/ca_bundle.der`. They are stored as
+concatenated DER certificates, not PEM. A small offset table remains in the
+executable; TLS initialization reads one certificate at a time and loads it
+into one shared wolfSSL context. The temporary DER buffer is reused for each
+certificate and released when TLS initialization returns, so the full bundle
+is not resident in application memory. The roots are still parsed only once, not per connection.
 
 **Peer certificate validity dates are checked against the PSP RTC.** The
 wolfSSL `XTIME()` hook calls `sceRtcGetCurrentClock()` with timezone `0` (UTC)
@@ -48,9 +51,11 @@ date validation for certificates presented by HTTPS servers. Chain signatures,
 issuer trust and exact hostname/IP matching remain mandatory. Expired or not-yet-
 valid server certificates are rejected.
 
-The bundled root list will age as CAs are added or removed. Updating
-`ca_bundle.h` from a current Mozilla-derived bundle is the way to refresh trust;
-there is no online root updater in this milestone.
+The bundled root list will age as CAs are added or removed. Refreshing trust
+requires replacing `.links/ca_bundle.der` and its matching count/offset metadata
+in `src/ca_bundle.h` from a current Mozilla-derived bundle; there is no online
+root updater in this milestone. The Makefile checks for the external asset and
+its expected 126,910-byte size before building.
 
 ## Random seed and clock
 
@@ -86,8 +91,9 @@ The archive is derived from the upstream wolfSSL 5.9.4-stable release (upstream
 archive SHA-256: `7256bfc89b183a75183806c7debfa203443873b0b4a562e1b80d68e01b45ac57`).
 The included curated archive has its own pinned SHA-256, checked before
 extraction. It is intentionally not a complete, general-purpose wolfSSL source
-distribution. `ca_bundle.h`, all Links2 sources, PSP-specific TLS glue, and the
-build scripts are also included. The build has no curl/wget fallback, Git clone,
+distribution. The CA offset metadata in `src/ca_bundle.h`, all Links2 sources,
+PSP-specific TLS glue, and the build scripts are also included. The DER trust
+bundle itself is a separate runtime asset at `.links/ca_bundle.der`. The build has no curl/wget fallback, Git clone,
 submodule, package manager, or network fetch; it fails locally if the bundled
 archive is absent or has the wrong checksum.
 
@@ -109,10 +115,12 @@ it must be compiled for the user's PSPDEV toolchain and ABI.
 
 ## PSP-1000 memory notes
 
-The CA bundle is roughly 127 KiB in DER form. It is compiled into the EBOOT and
-loaded once into a shared wolfSSL context; a normal HTTPS connection adds one
-wolfSSL session. No separate TLS worker, entropy collector, duplicate HTTP
-engine, or input-sweep UI is linked. TLS memory usage is logged around CA
+The CA bundle is roughly 127 KiB in DER form and is stored as the external
+`.links/ca_bundle.der` asset. TLS initialization reads it one certificate at a
+time into a reusable 4 KiB temporary buffer and loads each root into the shared
+wolfSSL context; the full DER bundle is not embedded in the EBOOT. A normal
+HTTPS connection adds one wolfSSL session. No separate entropy collector,
+duplicate HTTP engine, or input-sweep UI is linked. TLS memory usage is logged around CA
 loading as `TLS_MEMORY` so the actual heap cost can be checked on PSP-1000
 hardware/PPSSPP.
 

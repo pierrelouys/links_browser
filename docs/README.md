@@ -51,9 +51,10 @@ PSPLINK, and stages a portable install bundle at `dist/Links2/`. Copy its
 contents to a homebrew directory supported by your PSP launcher. The
 `graphics/` folder is required by Danzeff; `.links/` contains Links
 preferences, the preloaded `bookmarks.html` test set covering HTTPS, HTTP,
-redirects and lightweight pages, and the required `font_data.bin` asset. The
-font asset is read one glyph at a time rather than embedded in the executable,
-so keep it in `.links/` when installing or updating the browser.
+redirects and lightweight pages, plus the required `font_data.bin` and
+`ca_bundle.der` assets. Font glyphs and CA certificates are read from these
+external files rather than embedded in the executable, so keep both files in
+`.links/` when installing or updating the browser.
 
 ### One-command PSPLINK launch
 

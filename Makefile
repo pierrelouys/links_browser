@@ -70,7 +70,11 @@ tls-check: tls-deps
 	@test -f "$(TLS_BUILD)/include/wolfssl/options.h" || { \
 		echo "Missing generated wolfSSL headers. Run 'make tls-deps'." >&2; exit 1; }
 	@test -f src/ca_bundle.h || { \
-		echo "Missing bundled root certificates: src/ca_bundle.h" >&2; exit 1; }
+		echo "Missing CA bundle metadata: src/ca_bundle.h" >&2; exit 1; }
+	@test -f .links/ca_bundle.der || { \
+		echo "Missing external CA bundle: .links/ca_bundle.der" >&2; exit 1; }
+	@test "$$(wc -c < .links/ca_bundle.der | tr -d ' ')" = 126910 || { \
+		echo "Invalid external CA bundle size: expected 126910 bytes" >&2; exit 1; }
 	@grep -q '^#define CUSTOM_RAND_GENERATE_SEED links2_tls_seed' \
 		"$(TLS_BUILD)/include/wolfssl/options.h" || { \
 		echo "wolfSSL options do not match this PSP RNG hook; run 'make tls-deps'." >&2; exit 1; }
@@ -112,6 +116,7 @@ dist: EBOOT.PBP
 	cp links.cfg html.cfg dist/Links2/.links/
 	cp .links/bookmarks.html dist/Links2/.links/bookmarks.html
 	cp .links/font_data.bin dist/Links2/.links/font_data.bin
+	cp .links/ca_bundle.der dist/Links2/.links/ca_bundle.der
 	mkdir -p dist/Links2/docs
 	cp docs/README.md docs/CONTROLS.md docs/TLS.md docs/PSPLINK.md docs/MILESTONE-2.md docs/MILESTONE-3.md docs/NETWORK_RECOVERY.md dist/Links2/docs/
 

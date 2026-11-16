@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <pspnet_inet.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include <wolfssl/wolfcrypt/sha256.h>
 #include "ca_bundle.h"
@@ -170,21 +171,73 @@ static int tls_verify_peer(int preverify_ok, WOLFSSL_X509_STORE_CTX *store)
 
 static int tls_load_roots(WOLFSSL_CTX *ctx)
 {
+    FILE *bundle;
+    unsigned char der[LINKS2_CA_MAX_CERT_SIZE];
     int loaded = 0;
     int i;
+    long bundle_size;
+
+    /* The public trust anchors live outside the executable. Read one DER
+     * certificate at a time: wolfSSL parses it synchronously into the shared
+     * context, so the temporary input buffer can be reused for the next root. */
+    bundle = fopen("./.links/ca_bundle.der", "rb");
+    if (!bundle) {
+        psp_diag_log("TLS_CA", "cannot open .links/ca_bundle.der");
+        return 0;
+    }
+    /* Do not retain a stdio read buffer for the lifetime of TLS. */
+    setvbuf(bundle, NULL, _IONBF, 0);
+    if (fseek(bundle, 0, SEEK_END) != 0) {
+        psp_diag_log("TLS_CA", "cannot seek .links/ca_bundle.der");
+        fclose(bundle);
+        return 0;
+    }
+    bundle_size = ftell(bundle);
+    if (bundle_size < 0 ||
+        (unsigned long)bundle_size != (unsigned long)LINKS2_CA_BUNDLE_SIZE) {
+        psp_diag_log("TLS_CA", "invalid .links/ca_bundle.der size expected=%u actual=%ld",
+            (unsigned int)LINKS2_CA_BUNDLE_SIZE, bundle_size);
+        fclose(bundle);
+        return 0;
+    }
+    if (fseek(bundle, 0, SEEK_SET) != 0) {
+        psp_diag_log("TLS_CA", "cannot rewind .links/ca_bundle.der");
+        fclose(bundle);
+        return 0;
+    }
+
     for (i = 0; i < LINKS2_CA_COUNT; ++i) {
-        const unsigned char *der = LINKS2_CA_DER + LINKS2_CA_OFFSETS[i];
-        long der_len = (long)(LINKS2_CA_OFFSETS[i + 1] - LINKS2_CA_OFFSETS[i]);
+        unsigned int start = LINKS2_CA_OFFSETS[i];
+        unsigned int end = LINKS2_CA_OFFSETS[i + 1];
+        unsigned int der_len;
+        int result;
+
+        if (end <= start || end > (unsigned long)bundle_size ||
+            end - start > sizeof(der)) {
+            psp_diag_log("TLS_CA", "invalid root range index=%d start=%u end=%u",
+                i, start, end);
+            continue;
+        }
+        der_len = end - start;
+        if (fseek(bundle, (long)start, SEEK_SET) != 0 ||
+            fread(der, 1, der_len, bundle) != der_len) {
+            psp_diag_log("TLS_CA", "cannot read root index=%d offset=%u length=%u",
+                i, start, der_len);
+            break;
+        }
         /* A configured trust anchor is not a peer certificate in the
          * certification path. Permit loading its DER even if the anchor's
          * self-signed certificate validity window has elapsed; peer-chain
          * certificates are still checked against sceRtc by tls_verify_peer. */
-        int result = wolfSSL_CTX_load_verify_buffer_ex(ctx, der, der_len,
+        result = wolfSSL_CTX_load_verify_buffer_ex(ctx, der, (long)der_len,
             WOLFSSL_FILETYPE_ASN1, 0, WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY);
         if (result == WOLFSSL_SUCCESS) loaded++;
         else psp_diag_log("TLS_CA", "root index=%d rejected wolfssl=%d", i, result);
     }
-    psp_diag_log("TLS_CA", "loaded=%d bundled=%d", loaded, LINKS2_CA_COUNT);
+    memset(der, 0, sizeof(der));
+    fclose(bundle);
+    psp_diag_log("TLS_CA", "loaded=%d bundled=%d source=.links/ca_bundle.der",
+        loaded, LINKS2_CA_COUNT);
     return loaded;
 }
 
