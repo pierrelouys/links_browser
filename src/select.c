@@ -53,6 +53,12 @@ int w_max;
 #define PSP_POLL_FD_CAPACITY 256
 static struct SceNetInetPollfd psp_poll_fds[PSP_POLL_FD_CAPACITY];
 static unsigned char psp_poll_interest[PSP_POLL_FD_CAPACITY];
+/* Set by psp_map_poll_events(): this poll round produced a real readiness
+ * event / only the POLLNVAL placeholder that this PSP poll returns for every
+ * registered socket.  Used to avoid spinning the CPU at 100% (and starving the
+ * input and render threads) when nothing is actually ready. */
+static int psp_poll_saw_nval;
+static int psp_poll_saw_real;
 
 static int psp_map_poll_events(int fd, unsigned char interest, short revents,
                                fd_set *readfds, fd_set *writefds, fd_set *errorfds)
@@ -66,12 +72,23 @@ static int psp_map_poll_events(int fd, unsigned char interest, short revents,
         if (interest & 0x04) FD_SET(fd, errorfds);
         else if (interest & 0x01) FD_SET(fd, readfds);
         else if (interest & 0x02) FD_SET(fd, writefds);
-        if (revents & SCE_NET_INET_POLLNVAL)
-            psp_diag_log("SELECT_POLL", "POLLNVAL fd=%d interest=0x%02x revents=0x%04x",
-                         fd, interest, (unsigned int)revents);
+        if (revents & SCE_NET_INET_POLLNVAL) {
+            /* This fires on every pass for every idle socket.  Logging each
+             * one produced >6000 lines per run and ~2.6 ms per write on
+             * host0:, so only the first few and then powers of two are kept. */
+            static unsigned int nval_count;
+            ++nval_count;
+            psp_poll_saw_nval = 1;
+            if (nval_count <= 8 || !(nval_count & (nval_count - 1)))
+                psp_diag_log("SELECT_POLL", "POLLNVAL fd=%d interest=0x%02x revents=0x%04x count=%u",
+                             fd, interest, (unsigned int)revents, nval_count);
+        } else {
+            psp_poll_saw_real = 1;
+        }
         return 1;
     }
 
+    psp_poll_saw_real = 1;
     if ((interest & 0x04) && (revents & SCE_NET_INET_POLLPRI)) {
         FD_SET(fd, errorfds);
         return 1;
@@ -150,12 +167,19 @@ static int psp_socket_poll(int max_fd, fd_set *readfds, fd_set *writefds,
     FD_ZERO(writefds);
     FD_ZERO(errorfds);
 
+    psp_poll_saw_nval = 0;
+    psp_poll_saw_real = 0;
     result = sceNetInetPoll(psp_poll_fds, (size_t)count, timeout_ms);
     if (result >= 0) {
         for (fd = 0; fd < count; ++fd)
             ready += psp_map_poll_events(psp_poll_fds[fd].fd,
                 psp_poll_interest[fd], psp_poll_fds[fd].revents,
                 readfds, writefds, errorfds);
+        /* Only placeholder readiness: every idle TLS/HTTP socket is
+         * "ready" and its handler immediately re-arms.  Yield briefly so the
+         * input and GU threads keep running instead of being starved. */
+        if (ready && psp_poll_saw_nval && !psp_poll_saw_real)
+            sceKernelDelayThread(2000);
         return ready;
     }
 

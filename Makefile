@@ -14,35 +14,40 @@ PSP_EBOOT_TITLE = Links2 PSP
 
 PSPSDK = $(shell psp-config --pspsdk-path)
 
-INCDIR = third_party/build/wolfssl/include . psp psp/danzeff psp/screen psp/vram
+INCDIR = third_party/build/wolfssl/include src src/psp src/psp/danzeff src/psp/screen src/psp/vram
 TLS_VERSION = 5.9.4-stable
 TLS_BUILD = third_party/build/wolfssl
 
 CFLAGS = -O2 -G0 -Wall -DPSP -DHAVE_CONFIG_H -DDANZEFF_SCEGU -DHAVE_SSL
+
+# `make DIAG_VERBOSE=1` keeps the high-frequency diagnostic tags (per-input
+# sample, per-poll, slow-callback records) in links2.log.
+DIAG_VERBOSE ?= 0
+CFLAGS += -DLINKS_DIAG_VERBOSE=$(DIAG_VERBOSE)
 CXXFLAGS = -std=gnu++11 -fno-exceptions -fno-rtti
 
 LINKS_OBJS = \
- af_unix.o auth.o beos.o bfu.o block.o bookmarks.o builtin.o cache.o \
- charsets.o connect.o context.o cookies.o default.o dip.o directfb.o \
- dither.o dns.o drivers.o error.o file.o finger.o font_include.o \
- framebuffer.o ftp.o gif.o html.o html_gr.o html_r.o html_tbl.o http.o \
- https.o img.o imgcache.o ipret.o javascr.o javascript.o jpeg.o jsint.o \
- kbd.o language.o links_icon.o listedit.o lru.o mailto.o main.o md5.o \
- md5hl.o menu.o memory.o ns.o objreq.o os_dep.o pmshell.o png.o pomocny.o \
- regexp.o sched.o select.o session.o smb.o svgalib.o terminal.o tiff.o \
- types.o url.o view.o view_gr.o win32.o x.o xbm.o
+ src/af_unix.o src/auth.o src/beos.o src/bfu.o src/block.o src/bookmarks.o src/builtin.o src/cache.o \
+ src/charsets.o src/connect.o src/context.o src/cookies.o src/default.o src/dip.o src/directfb.o \
+ src/dither.o src/dns.o src/drivers.o src/error.o src/file.o src/finger.o src/font_include.o \
+ src/framebuffer.o src/ftp.o src/gif.o src/html.o src/html_gr.o src/html_r.o src/html_tbl.o src/http.o \
+ src/https.o src/img.o src/imgcache.o src/ipret.o src/javascr.o src/javascript.o src/jpeg.o src/jsint.o \
+ src/kbd.o src/language.o src/links_icon.o src/listedit.o src/lru.o src/mailto.o src/main.o src/md5.o \
+ src/md5hl.o src/menu.o src/memory.o src/ns.o src/objreq.o src/os_dep.o src/pmshell.o src/png.o src/pomocny.o \
+ src/regexp.o src/sched.o src/select.o src/session.o src/smb.o src/svgalib.o src/terminal.o src/tiff.o \
+ src/types.o src/url.o src/view.o src/view_gr.o src/win32.o src/x.o src/xbm.o
 
-PSP_OBJS = psp_main.o psp.o psp_network.o psp_diag.o psp_tls.o psp_memory.o psp_oom.o psp/pspgu.o \
- psp/screen/Screen.o psp/vram/valloc.o psp/danzeff/danzeff.o
+PSP_OBJS = src/psp_main.o src/psp.o src/psp_network.o src/psp_diag.o src/psp_tls.o src/psp_memory.o src/psp_oom.o src/psp/pspgu.o \
+ src/psp/screen/Screen.o src/psp/vram/valloc.o src/psp/danzeff/danzeff.o
 
 OBJS = $(LINKS_OBJS) $(PSP_OBJS)
 
 # Keep the allocator probes as real malloc/realloc/free calls, matching the
 # supplied PSP RAM diagnostic's build settings.
-psp_memory.o psp_oom.o: CFLAGS += -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc -fno-builtin-free
-psp_memory.o psp_main.o session.o: psp_memory.h
-psp_diag.o psp_main.o psp_memory.o psp_oom.o select.o psp/pspgu.o: psp_diag.h
-psp_oom.o psp_main.o select.o session.o: psp_oom.h
+src/psp_memory.o src/psp_oom.o: CFLAGS += -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc -fno-builtin-free
+src/psp_memory.o src/psp_main.o src/session.o: src/psp_memory.h
+src/psp_diag.o src/psp_main.o src/psp_memory.o src/psp_oom.o src/select.o src/sched.o src/psp/pspgu.o: src/psp_diag.h
+src/psp_oom.o src/psp_main.o src/select.o src/session.o: src/psp_oom.h
 
 # Static wolfSSL must precede the libraries it references. PSP system import
 # stubs are supplied by psp-gcc specs and build.mak; do not list them twice.
@@ -62,8 +67,8 @@ tls-check: tls-deps
 		echo "Missing PSP wolfSSL library. Run 'make tls-deps'." >&2; exit 1; }
 	@test -f "$(TLS_BUILD)/include/wolfssl/options.h" || { \
 		echo "Missing generated wolfSSL headers. Run 'make tls-deps'." >&2; exit 1; }
-	@test -f ca_bundle.h || { \
-		echo "Missing bundled root certificates: ca_bundle.h" >&2; exit 1; }
+	@test -f src/ca_bundle.h || { \
+		echo "Missing bundled root certificates: src/ca_bundle.h" >&2; exit 1; }
 	@grep -q '^#define CUSTOM_RAND_GENERATE_SEED links2_tls_seed' \
 		"$(TLS_BUILD)/include/wolfssl/options.h" || { \
 		echo "wolfSSL options do not match this PSP RNG hook; run 'make tls-deps'." >&2; exit 1; }
@@ -86,7 +91,7 @@ include $(PSPSDK)/lib/build.mak
 CFLAGS += -DSIZEOF_LONG=4 -DSIZEOF_LONG_LONG=8 -std=gnu89
 CXXFLAGS += -DGUSCREEN
 
-http.o jsint.o: psp_browser_compat.h
+src/http.o src/jsint.o: src/psp_browser_compat.h
 
 $(TARGET).elf: | tls-check
 
@@ -101,7 +106,8 @@ dist: EBOOT.PBP
 	cp links.cfg html.cfg dist/Links2/.links/
 	cp .links/bookmarks.html dist/Links2/.links/bookmarks.html
 	cp dithertable.bin dist/Links2/
-	cp README.md CONTROLS.md TLS.md PSPLINK.md MILESTONE-2.md MILESTONE-3.md dist/Links2/
+	mkdir -p dist/Links2/docs
+	cp docs/README.md docs/CONTROLS.md docs/TLS.md docs/PSPLINK.md docs/MILESTONE-2.md docs/MILESTONE-3.md docs/NETWORK_RECOVERY.md dist/Links2/docs/
 
 clean-dist:
 	rm -rf dist

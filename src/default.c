@@ -1408,10 +1408,19 @@ int async_lookup = 0; /* Avoid a short-lived DNS worker thread on PSP. */
 int async_lookup = 1;
 #endif
 int download_utime = 0;
+#ifdef PSP
+/* The PSP inet stack has a small fixed buffer pool: with 10 connections the
+ * log shows ENOBUFS/ENOMEM failures and then a hung browser. */
+int max_connections = 6;
+int max_connections_to_host = 3;
+int max_tries = 3;
+int receive_timeout = 45;
+#else
 int max_connections = 10;
 int max_connections_to_host = 8;
 int max_tries = 3;
 int receive_timeout = 120;
+#endif
 int unrestartable_receive_timeout = 600;
 
 int screen_width = 80;

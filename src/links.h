@@ -1156,6 +1156,14 @@ struct connection {
 	void *psp_tls_job;
 	int psp_tls_retry_timer;
 #endif
+#ifdef PSP
+	/* Resource-exhaustion backoff (ENOBUFS/ENOMEM from the PSP network stack):
+	 * the connection is parked in the queue until psp_defer_until instead of
+	 * being retried immediately in a tight loop. */
+	ttime psp_defer_until;
+	int psp_defers;
+	ttime psp_connect_probe_start;	/* first connect-completion probe, for the 3 s cap */
+#endif
 };
 
 extern struct list_head queue;
@@ -1233,6 +1241,12 @@ static inline int getpri(struct connection *c)
 
 #define S_SSL_ERROR		-1400
 #define S_NO_SSL		-1401
+#define S_SSL_CERT_NAME		-1402
+#define S_SSL_CERT_UNTRUSTED	-1403
+#define S_SSL_CERT_DATE		-1404
+#define S_SSL_PROTOCOL		-1405
+#define S_SSL_NO_WORKER		-1406
+#define S_SSL_PEER_CLOSED	-1407
 
 #define S_NO_SMB_CLIENT		-1500
 
@@ -3690,6 +3704,9 @@ void find_next(struct session *, struct f_data_c *, int);
 void find_next_back(struct session *, struct f_data_c *, int);
 void set_frame(struct session *, struct f_data_c *, int);
 struct f_data_c *current_frame(struct session *);
+#ifdef PSP
+void psp_scroll_page(int dx, int dy);
+#endif
 void reset_form(struct f_data_c *f, int form_num);
 void set_textarea(struct session *, struct f_data_c *, int);
 

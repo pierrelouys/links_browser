@@ -3094,6 +3094,38 @@ int frame_ev(struct session *ses, struct f_data_c *fd, struct event *ev)
 	return x;
 }
 
+#if defined(PSP) && defined(G)
+/* Scroll the active document by (dx, dy) pixels.  Used by the PSP analog
+ * stick (Square held): it does not depend on the cursor position, on the
+ * link under it or on which form field has focus.  Does nothing while a menu
+ * or dialog is open so the stick cannot scroll a page hidden behind it. */
+void psp_scroll_page(int dx, int dy)
+{
+	struct session *ses;
+	struct f_data_c *fd;
+	int maxx, maxy, nx, ny;
+	if (!F || list_empty(sessions)) return;
+	ses = (struct session *)sessions.next;
+	if (!ses->term || !ses->win || (struct window *)ses->term->windows.next != ses->win) return;
+	fd = current_frame(ses);
+	if (!fd || !fd->f_data || !fd->vs) return;
+	maxy = fd->f_data->y - fd->yw + fd->f_data->hsb * G_SCROLL_BAR_WIDTH;
+	maxx = fd->f_data->x - fd->xw + fd->f_data->vsb * G_SCROLL_BAR_WIDTH;
+	if (maxy < 0) maxy = 0;
+	if (maxx < 0) maxx = 0;
+	nx = fd->vs->view_posx + dx;
+	ny = fd->vs->view_pos + dy;
+	if (nx < 0) nx = 0;
+	if (nx > maxx) nx = maxx;
+	if (ny < 0) ny = 0;
+	if (ny > maxy) ny = maxy;
+	if (nx == fd->vs->view_posx && ny == fd->vs->view_pos) return;
+	fd->vs->view_posx = fd->vs->orig_view_posx = nx;
+	fd->vs->view_pos = fd->vs->orig_view_pos = ny;
+	draw_fd_nrd(fd);
+}
+#endif
+
 struct f_data_c *current_frame(struct session *ses)
 {
 	struct f_data_c *fd, *fdd;

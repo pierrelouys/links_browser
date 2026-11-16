@@ -7,6 +7,9 @@
 #ifdef PSP
 #include "psp_diag.h"
 #include "psp_net_compat.h"
+#ifdef PSP
+#include <pspnet_inet.h>
+#endif
 #define PSP_NET_LOG(...) do { psp_diag_log("NET", __VA_ARGS__); } while (0)
 #else
 #define PSP_NET_LOG(...) do { } while (0)
@@ -163,26 +166,105 @@ static void psp_ssl_handshake_step(struct connection *c);
 static void psp_ssl_begin(struct connection *c);
 static void psp_ssl_begin_retry(void *data);
 
+/* One persistent worker thread is created at startup and reused for every
+ * handshake step.  The earlier design created and deleted a 48 KiB thread for
+ * each WANT_READ round trip; once the user-memory tail below the heap became
+ * fragmented, sceKernelCreateThread() failed with 0x80020190 (no memory) and
+ * every later HTTPS request was aborted.  A persistent thread cannot fail that
+ * way after startup, and costs one semaphore signal per step instead. */
+#define PSP_TLS_WORKER_STACK (48 * 1024)
+static SceUID psp_tls_thread = -1;
+static SceUID psp_tls_sema = -1;
+static volatile int psp_tls_quit;
+static struct psp_tls_handshake_job * volatile psp_tls_pending_job;
+
 static int psp_tls_handshake_worker(SceSize args, void *argp)
 {
-    struct psp_tls_handshake_job *job = NULL;
+    struct psp_tls_handshake_job *job;
     (void)args;
-    if (argp) memcpy(&job, argp, sizeof(job));
-    if (!job) return 0;
-    if (!job->ssl) {
-        job->result = -1;
-        job->error = -1;
+    (void)argp;
+    for (;;) {
+        if (sceKernelWaitSema(psp_tls_sema, 1, NULL) < 0) break;
+        if (psp_tls_quit) break;
+        job = psp_tls_pending_job;
+        if (!job) continue;
+        if (!job->ssl) {
+            job->result = -1;
+            job->error = -1;
+        } else {
+            /* The worker uses only job-owned SSL/fd state. Cancellation can
+             * therefore detach the browser connection without leaving a
+             * worker-side connection pointer. */
+            job->result = wolfSSL_connect(job->ssl);
+            job->error = job->result == WOLFSSL_SUCCESS ? 0 :
+                wolfSSL_get_error(job->ssl, job->result);
+        }
+        /* The main thread polls done before consuming result/error. */
         job->done = 1;
-        return 0;
     }
-    /* The worker uses only job-owned SSL/fd state. Cancellation can therefore
-     * detach the browser connection without leaving a worker-side c pointer. */
-    job->result = wolfSSL_connect(job->ssl);
-    job->error = job->result == WOLFSSL_SUCCESS ? 0 :
-        wolfSSL_get_error(job->ssl, job->result);
-    /* The main thread polls done before consuming result/error. */
-    job->done = 1;
     return 0;
+}
+
+/* Called once from the EBOOT main thread, before the heap is under pressure.
+ * Also retried lazily from the handshake path if the first attempt failed. */
+int psp_tls_worker_init(void)
+{
+    int start_result;
+    if (psp_tls_thread >= 0) return 0;
+    psp_tls_quit = 0;
+    if (psp_tls_sema < 0) {
+        psp_tls_sema = sceKernelCreateSema("Links2TLSJob", 0, 0, 1, NULL);
+        if (psp_tls_sema < 0) {
+            psp_diag_log("TLS_WORKER", "CreateSema failed result=%08X",
+                (unsigned int)psp_tls_sema);
+            psp_tls_sema = -1;
+            return -1;
+        }
+    }
+    psp_tls_thread = sceKernelCreateThread("Links2TLS", psp_tls_handshake_worker,
+        48, PSP_TLS_WORKER_STACK, PSP_THREAD_ATTR_USER, NULL);
+    if (psp_tls_thread < 0) {
+        psp_diag_log("TLS_WORKER", "persistent CreateThread failed result=%08X free=%d max=%d",
+            (unsigned int)psp_tls_thread, (int)sceKernelTotalFreeMemSize(),
+            (int)sceKernelMaxFreeMemSize());
+        psp_tls_thread = -1;
+        return -1;
+    }
+    start_result = sceKernelStartThread(psp_tls_thread, 0, NULL);
+    if (start_result < 0) {
+        psp_diag_log("TLS_WORKER", "persistent StartThread failed result=%08X",
+            (unsigned int)start_result);
+        sceKernelDeleteThread(psp_tls_thread);
+        psp_tls_thread = -1;
+        return -1;
+    }
+    psp_diag_log("TLS_WORKER", "persistent worker started uid=%d stack=%d",
+        (int)psp_tls_thread, PSP_TLS_WORKER_STACK);
+    return 0;
+}
+
+void psp_tls_worker_shutdown(void)
+{
+    if (psp_tls_thread < 0) return;
+    psp_tls_quit = 1;
+    sceKernelSignalSema(psp_tls_sema, 1);
+    sceKernelWaitThreadEnd(psp_tls_thread, NULL);
+    sceKernelDeleteThread(psp_tls_thread);
+    psp_tls_thread = -1;
+}
+
+/* Map wolfSSL error numbers (wolfssl/error-ssl.h) to specific UI states so the
+ * error dialog says what actually went wrong instead of just "SSL error". */
+static int psp_tls_error_state(int error)
+{
+    switch (error) {
+    case -322: return S_SSL_CERT_NAME;		/* DOMAIN_NAME_MISMATCH */
+    case -188: case -155: case -140: return S_SSL_CERT_UNTRUSTED;	/* NO_SIGNER / SIG_CONFIRM / unknown CA */
+    case -150: case -151: return S_SSL_CERT_DATE;	/* BEFORE/AFTER_DATE */
+    case -326: case -261: case -170: case -171: return S_SSL_PROTOCOL;	/* VERSION / no common suite */
+    case -308: case -397: case -1: return S_SSL_PEER_CLOSED;	/* socket/closed by peer */
+    default: return S_SSL_ERROR;
+    }
 }
 
 static void psp_ssl_handshake_result(struct connection *c,
@@ -222,7 +304,15 @@ static void psp_ssl_handshake_result(struct connection *c,
     }
     psp_diag_log("TLS_HANDSHAKE", "failed host=%s fd=%d result=%d wolfssl_error=%d",
         c->url, fd, result, error);
-    setcstate(c, S_SSL_ERROR);
+    setcstate(c, psp_tls_error_state(error));
+    /* A socket-level failure (SOCKET_ERROR_E -308, CONN_RST/CLOSE) is usually
+     * transient right after connect.  Reconnect with a fresh socket and SSL
+     * object through the normal retry path (bounded by max_tries) instead of
+     * showing an error for the first attempt of a page. */
+    if (error == -308 || error == -397 || error == -1) {
+        retry_connection(c);
+        return;
+    }
     abort_connection(c);
 }
 
@@ -280,9 +370,7 @@ static void psp_ssl_handshake_poll(void *data)
     c = job->connection;
     elapsed = psp_diag_time_us() - job->started_us;
     fd = job->fd;
-    /* Join before reading worker output so completion is fully visible. */
-    sceKernelWaitThreadEnd(job->thread, NULL);
-    sceKernelDeleteThread(job->thread);
+    /* done is written last by the worker, after result/error. */
     result = job->result;
     error = job->error;
     if (psp_tls_worker_active == job) psp_tls_worker_active = NULL;
@@ -350,37 +438,27 @@ void psp_ssl_handshake_cancel(struct connection *c)
 static int psp_ssl_start_handshake_worker(struct connection *c, int fd)
 {
     struct psp_tls_handshake_job *job;
-    int start_result;
+    if (psp_tls_thread < 0 && psp_tls_worker_init() < 0) return 0;
     job = mem_calloc(sizeof(*job));
     job->connection = c;
     job->ssl = c->ssl;
     job->fd = fd;
-    job->thread = sceKernelCreateThread("Links2TLS", psp_tls_handshake_worker,
-        48, 48 * 1024, PSP_THREAD_ATTR_USER, NULL);
+    job->thread = psp_tls_thread;
     job->timer_id = -1;
     job->started_us = psp_diag_time_us();
-    if (job->thread < 0) {
-        psp_diag_log("TLS_WORKER", "CreateThread failed result=%08X",
-            (unsigned int)job->thread);
-        mem_free(job);
-        return 0;
-    }
     c->psp_tls_job = job;
     psp_tls_worker_active = job;
+    psp_tls_pending_job = job;
     setcstate(c, S_SSL_NEG);
-    start_result = sceKernelStartThread(job->thread, sizeof(job), &job);
-    if (start_result < 0) {
-        psp_diag_log("TLS_WORKER", "StartThread failed uid=%d result=%08X",
-            (int)job->thread, (unsigned int)start_result);
+    if (sceKernelSignalSema(psp_tls_sema, 1) < 0) {
+        psp_diag_log("TLS_WORKER", "SignalSema failed fd=%d", fd);
         c->psp_tls_job = NULL;
         psp_tls_worker_active = NULL;
-        sceKernelDeleteThread(job->thread);
+        psp_tls_pending_job = NULL;
         mem_free(job);
         return 0;
     }
     job->timer_id = install_timer(5, psp_ssl_handshake_poll, job);
-    psp_diag_log("TLS_WORKER", "started fd=%d uid=%d priority=48 poll_ms=5",
-        fd, (int)job->thread);
     return 1;
 }
 
@@ -409,12 +487,16 @@ static void psp_ssl_handshake_step(struct connection *c)
     }
     if (psp_ssl_start_handshake_worker(c, fd)) return;
 
-    /* Do not fall back to wolfSSL_connect() on the browser thread: that is
-     * the exact 700 ms+ event-loop stall measured in the diagnostic log. If
-     * PSP cannot allocate a worker, fail this connection cleanly instead. */
-    psp_diag_log("TLS_WORKER", "worker unavailable; aborting HTTPS handshake fd=%d", fd);
-    setcstate(c, S_SSL_ERROR);
-    abort_connection(c);
+    /* The worker thread could not be created or signalled.  Rather than
+     * failing every HTTPS page, run this handshake step on the browser
+     * thread.  It may stall the UI for a few hundred ms but the page loads. */
+    psp_diag_log("TLS_WORKER", "worker unavailable; running handshake step inline fd=%d", fd);
+    {
+        struct conn_info *ib = (struct conn_info *)c->buffer;
+        int result = wolfSSL_connect(c->ssl);
+        int error = result == WOLFSSL_SUCCESS ? 0 : wolfSSL_get_error(c->ssl, result);
+        psp_ssl_handshake_result(c, ib, fd, result, error);
+    }
 }
 
 static void psp_ssl_begin_retry(void *data)
@@ -547,8 +629,17 @@ void dns_found(struct connection *c, int state)
 		int flags = fcntl(s, F_GETFL, 0);
 		int nonblock_result = (flags < 0) ? -1 : fcntl(s, F_SETFL, flags | O_NONBLOCK);
 #ifdef PSP
+		int nonblock_errno = errno;
 		PSP_NET_LOG("[Links2 NET] nonblock setup fd=%d flags=%d result=%d errno=%d url=%s\n",
-			s, flags, nonblock_result, errno, c->url);
+			s, flags, nonblock_result, nonblock_errno, c->url);
+		/* A socket left in blocking mode would make connect()/recv() freeze the
+		 * whole browser, so a failed fcntl() (ENOMEM/ENOBUFS under network buffer
+		 * pressure in the log) must fail this attempt instead of being ignored. */
+		if (nonblock_result < 0) {
+			setcstate(c, nonblock_errno > 0 ? -nonblock_errno : -ENOBUFS);
+			retry_connection(c);
+			return;
+		}
 #else
 		(void)nonblock_result;
 #endif
@@ -652,6 +743,36 @@ void connected(struct connection *c)
 		if (err >= 10000 && err < 11000) err -= 10000;	/* EMX */
 #endif
 	}
+#ifdef PSP
+	if (err == 0) {
+		/* The PSP poll reports every socket as ready (POLLNVAL placeholder), so
+		 * this handler can run a few ms after connect() was issued, before the
+		 * SYN/ACK can have arrived, while SO_ERROR is still 0.  Sending on such a
+		 * socket fails (ENOTCONN).  sceNetInet* calls (getpeername, poll) are
+		 * invalid on these descriptors (EBADF), so probe with the same libc
+		 * recv() the data path uses: MSG_PEEK on a connecting socket gives
+		 * ENOTCONN, on an established idle socket EAGAIN.  Only ENOTCONN counts
+		 * as "not yet" (errno is cleared first, so a stale value cannot fool it),
+		 * and waiting is capped so this can never hang a connection. */
+		char probe_byte;
+		int probe_n, probe_errno;
+		if (!c->psp_connect_probe_start) c->psp_connect_probe_start = get_time() | 1;
+		errno = 0;
+		probe_n = (int)recv(fd, &probe_byte, 1, MSG_PEEK);
+		probe_errno = errno;
+		if (probe_n < 0 && probe_errno == ENOTCONN &&
+		    get_time() - c->psp_connect_probe_start < 3000) {
+			static unsigned int not_ready_logged;
+			if (not_ready_logged++ < 12)
+				PSP_NET_LOG("[Links2 NET] connect not complete yet (recv probe ENOTCONN); waiting fd=%d url=%s\n",
+					fd, c->url);
+			set_handlers(fd, NULL, (void(*)(void *))connected, NULL, c);
+			return;
+		}
+		PSP_NET_LOG("[Links2 NET] connect probe fd=%d n=%d errno=%d waited_ms=%d url=%s\n",
+			fd, probe_n, probe_errno, (int)(get_time() - c->psp_connect_probe_start), c->url);
+	}
+#endif
 	if (err > 0) {
 		PSP_NET_LOG("[Links2 NET] asynchronous connect failed fd=%d error=%d (%s) url=%s\n",
 			fd, err, strerror(err), c->url);

@@ -131,7 +131,74 @@ void psp_diag_context_get(char *buffer, unsigned int capacity)
         diag_context_completed[0].write_us);
 }
 
-static void diag_write_line(const char *line, int length)
+/* ---- volume control -------------------------------------------------------
+ * A 4-minute browsing session produced ~60,000 lines, mostly per-input-sample,
+ * per-poll and per-slow-callback records, and each synchronous sceIoWrite cost
+ * ~2.6 ms median (641 ms worst) on host0:.  That logging made the input thread
+ * itself the main source of "slow callbacks".  Now:
+ *   - high-frequency tags are dropped unless a file named links2.verbose
+ *     are enabled by building with DIAG_VERBOSE=1;
+ *   - the remaining lines are buffered and written in batches; warnings and
+ *     errors flush immediately so a crash loses little. */
+#define DIAG_BUF_CAPACITY 8192
+#define DIAG_FLUSH_INTERVAL_US 500000UL
+/* Build with `make DIAG_VERBOSE=1` (-DLINKS_DIAG_VERBOSE=1) to keep the
+ * high-frequency tags below; the default build drops them. */
+#ifndef LINKS_DIAG_VERBOSE
+#define LINKS_DIAG_VERBOSE 0
+#endif
+static const int diag_verbose = LINKS_DIAG_VERBOSE;
+static char diag_buf[DIAG_BUF_CAPACITY];
+static int diag_buf_len;
+static unsigned long diag_last_flush_us;
+
+static int diag_tag_is_noisy(const char *tag)
+{
+    static const char *const noisy[] = {
+        "CALLBACK_SLOW", "INPUT_CALLBACK_SLOW", "TLS_IO", "SELECT_POLL",
+        "SELECT_GAP", "INPUT_GAP", "INPUT_SAMPLE", "INPUT_NO_CURSOR_MOVE",
+        "CURSOR_APPLY_BEGIN", "CURSOR_APPLY_END", "CURSOR_ANALOG_MOVE_SKIPPED",
+        "CURSOR_ANALOG_DRAG_DISPATCH", "INPUT_CURSOR_SUPPRESSED", "GU_FRAME_GAP",
+        "INPUT_BUTTON", NULL
+    };
+    int i;
+    if (!tag) return 0;
+    for (i = 0; noisy[i]; i++)
+        if (!strcmp(tag, noisy[i])) return 1;
+    return 0;
+}
+
+static int diag_tag_forces_flush(const char *tag)
+{
+    return tag && (!strcmp(tag, "ERR") || !strcmp(tag, "ERROR") ||
+        !strcmp(tag, "FATAL") || !strcmp(tag, "BOOT") || !strcmp(tag, "LOG") ||
+        !strcmp(tag, "THREAD") || !strcmp(tag, "TLS_WORKER") ||
+        !strcmp(tag, "SESSION") || !strcmp(tag, "MEMORY"));
+}
+
+static void diag_raw_write(const char *data, int length)
+{
+    int written, total = 0;
+    unsigned long started = psp_diag_time_us();
+    while (total < length) {
+        written = sceIoWrite(diag_fd, data + total, length - total);
+        if (written <= 0) break;
+        total += written;
+    }
+    diag_write_total_us += psp_diag_time_us() - started;
+}
+
+/* caller holds diag_sema */
+static void diag_flush_locked(void)
+{
+    if (diag_buf_len > 0 && diag_fd >= 0) diag_raw_write(diag_buf, diag_buf_len);
+    diag_buf_len = 0;
+    diag_last_flush_us = psp_diag_time_us();
+}
+
+static void diag_write_line_ex(const char *line, int length, int force_flush);
+
+static void diag_write_line_ex(const char *line, int length, int force_flush)
 {
     int written;
     int total = 0;
@@ -146,13 +213,16 @@ static void diag_write_line(const char *line, int length)
         diag_lock_wait_total_us += psp_diag_time_us() - lock_started_us;
     }
     if (!diag_ready || diag_fd < 0) goto done;
-    write_started_us = psp_diag_time_us();
-    while (total < length) {
-        written = sceIoWrite(diag_fd, line + total, length - total);
-        if (written <= 0) break;
-        total += written;
+    (void)written; (void)total; (void)write_started_us;
+    if (length > DIAG_BUF_CAPACITY - diag_buf_len) diag_flush_locked();
+    if (length > DIAG_BUF_CAPACITY) {
+        diag_raw_write(line, length);
+    } else {
+        memcpy(diag_buf + diag_buf_len, line, (size_t)length);
+        diag_buf_len += length;
     }
-    diag_write_total_us += psp_diag_time_us() - write_started_us;
+    if (force_flush || psp_diag_time_us() - diag_last_flush_us > DIAG_FLUSH_INTERVAL_US)
+        diag_flush_locked();
 
 done:
     if (locked) sceKernelSignalSema(diag_sema, 1);
@@ -281,6 +351,7 @@ void psp_diag_log(const char *tag, const char *format, ...)
     unsigned long tick;
 
     if (!diag_ready || !format) return;
+    if (!diag_verbose && diag_tag_is_noisy(tag)) return;
 
     va_start(ap, format);
     message_length = vsnprintf(message, sizeof(message), format, ap);
@@ -293,7 +364,7 @@ void psp_diag_log(const char *tag, const char *format, ...)
         tick, tag ? tag : "DIAG", message);
     if (line_length <= 0) return;
     if (line_length >= (int)sizeof(line)) line_length = sizeof(line) - 1;
-    diag_write_line(line, line_length);
+    diag_write_line_ex(line, line_length, diag_tag_forces_flush(tag));
 }
 
 void psp_diag_close(void)
@@ -308,6 +379,7 @@ void psp_diag_close(void)
     }
     diag_ready = 0;
     if (diag_fd >= 0) {
+        diag_flush_locked();
         sceIoClose(diag_fd);
         diag_fd = -1;
     }

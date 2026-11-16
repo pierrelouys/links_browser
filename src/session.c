@@ -102,7 +102,27 @@ unsigned char *get_err_msg(int state)
 		unk:
 		return TEXT(T_UNKNOWN_ERROR);
 	}
-	if (!(e = strerror(-state)) || !*e) goto unk;
+#ifdef PSP
+	{
+		const char *friendly = NULL;
+		switch (-state) {
+		case ENOBUFS: case ENOMEM: case EMFILE: case ENFILE:
+			friendly = "PSP network buffers exhausted (too many simultaneous connections); retried automatically but gave up"; break;
+		case ECONNREFUSED: friendly = "Connection refused by the server"; break;
+		case ECONNRESET: friendly = "Connection reset by the server"; break;
+		case ETIMEDOUT: friendly = "Connection timed out"; break;
+		case ENETUNREACH: case EHOSTUNREACH: friendly = "Network unreachable - check the Wi-Fi connection"; break;
+		case ENETDOWN: friendly = "Network is down - check the Wi-Fi connection"; break;
+		case EBADF: case ENOTCONN: friendly = "Connection was lost (socket closed by the network stack)"; break;
+		case EAGAIN: friendly = "Network temporarily unavailable"; break;
+		default: break;
+		}
+		if (friendly) e = (unsigned char *)friendly; else e = (unsigned char *)strerror(-state);
+	}
+	if (!e || !*e) goto unk;
+#else
+	if (!(e = (unsigned char *)strerror(-state)) || !*e) goto unk;
+#endif
 #ifdef PSP
 	psp_diag_log("ERR", "get_err_msg state=%d errno=%d text=%s",
 		state, -state, e);

@@ -6,13 +6,14 @@
 | Cross | Left mouse button / drag while held |
 | Triangle | Right mouse button / drag while held |
 | Circle | Enter / activate |
-| Square | Escape |
+| Square (tap) | Escape |
+| Square (held) + Analog | Scroll the page up/down/left/right, wherever the cursor is; releasing Square after scrolling does not send Escape |
 | Select | Open Links' built-in menu (F10) |
 | Select + Square | Reset cookies |
-| Up / Down | Move focus or scroll one line |
-| R + Up / Down | Page up / page down |
-| Left / Right | Previous / next navigation key (`[` / `]`) |
-| R + Left / Right | Left / right cursor key |
+| Up / Down | Move focus or scroll one line; hold to keep scrolling (repeats after ~0.35 s) |
+| R + Up / Down | Page up / page down; hold to repeat |
+| Left / Right | Previous / next navigation key (`[` / `]`); hold to repeat |
+| R + Left / Right | Left / right cursor key; hold to repeat |
 | L + Analog | Scroll the virtual page |
 | Start | Toggle Danzeff keyboard |
 | Danzeff Start | Commit typed input and close keyboard |

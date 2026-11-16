@@ -5,6 +5,9 @@
  */
 
 #include "links.h"
+#ifdef PSP
+#include "psp_diag.h"
+#endif
 
 tcount connection_count = 0;
 
@@ -436,6 +439,83 @@ void run_connection(struct connection *c)
 	func(c);
 }
 
+#ifdef PSP
+/* ---- PSP network-resource pressure handling --------------------------------
+ * The PSP inet stack has a small fixed buffer pool.  The log of a long BBC
+ * session shows connect()/fcntl() failing with ENOBUFS (105) and ENOMEM (12)
+ * once ~10 sockets were open, after which every attempt on the page failed in
+ * a tight retry loop.  Instead: lower the number of concurrent connections
+ * when this happens, park the failed connection for a growing delay, and let
+ * the ceiling recover slowly once the stack has been quiet for a while. */
+#define PSP_NET_DEFAULT_CEILING		6
+#define PSP_NET_MIN_CEILING		2
+#define PSP_NET_RECOVER_MS		20000
+#define PSP_NET_MAX_DEFERS		8
+
+static int psp_net_ceiling = 0;		/* 0: no pressure seen, use configured limits */
+static ttime psp_net_pressure_time;
+static int psp_defer_timer = -1;
+
+int psp_net_connection_limit(void)
+{
+	int lim = max_connections;
+	if (psp_net_ceiling > 0) {
+		if (get_time() - psp_net_pressure_time > PSP_NET_RECOVER_MS) {
+			psp_net_ceiling++;
+			psp_net_pressure_time = get_time();
+			if (psp_net_ceiling >= max_connections) psp_net_ceiling = 0;
+		}
+	}
+	if (psp_net_ceiling > 0 && psp_net_ceiling < lim) lim = psp_net_ceiling;
+	return lim;
+}
+
+int psp_net_host_limit(void)
+{
+	int lim = max_connections_to_host;
+	int total = psp_net_connection_limit();
+	if (lim > total) lim = total;
+	return lim < 1 ? 1 : lim;
+}
+
+int psp_is_resource_error(int state)
+{
+	return state == -ENOBUFS || state == -ENOMEM || state == -EMFILE || state == -ENFILE;
+}
+
+static void psp_defer_timer_fn(void *dummy)
+{
+	psp_defer_timer = -1;
+	register_bottom_half(check_queue, NULL);
+}
+
+/* Park c in the queue (state S_WAIT) and retry it after a backoff.  Returns 1
+ * if the connection was parked, 0 if it has been deferred too often and the
+ * caller should fail it with the resource error still in c->state. */
+int psp_defer_connection(struct connection *c)
+{
+	int cur = psp_net_connection_limit();
+	int n = active_connections - 1;
+	ttime delay;
+	int shift;
+	if (c->psp_defers >= PSP_NET_MAX_DEFERS) return 0;
+	if (n > cur - 1) n = cur - 1;
+	if (n < PSP_NET_MIN_CEILING) n = PSP_NET_MIN_CEILING;
+	psp_net_ceiling = n;
+	psp_net_pressure_time = get_time();
+	shift = c->psp_defers < 4 ? c->psp_defers : 4;
+	delay = 300 << shift;
+	c->psp_defers++;
+	c->psp_defer_until = get_time() + delay;
+	psp_diag_log("NET", "resource pressure state=%d active=%d new_limit=%d defer=%u ms (attempt %d/%d) url=%s",
+		c->state, active_connections, n, (unsigned)delay, c->psp_defers, PSP_NET_MAX_DEFERS, c->url);
+	suspend_connection(c);
+	if (psp_defer_timer != -1) kill_timer(psp_defer_timer);
+	psp_defer_timer = install_timer(delay + 5, psp_defer_timer_fn, NULL);
+	return 1;
+}
+#endif
+
 int is_connection_restartable(struct connection *c)
 {
 	return !(c->unrestartable >= 2 || (c->tries + 1 >= (max_tries ? max_tries : 1000)));
@@ -443,6 +523,9 @@ int is_connection_restartable(struct connection *c)
 
 void retry_connection(struct connection *c)
 {
+#ifdef PSP
+	if (psp_is_resource_error(c->state) && psp_defer_connection(c)) return;
+#endif
 	interrupt_connection(c);
 	if (!is_connection_restartable(c)) {
 		/*send_connection_info(c);*/
@@ -472,6 +555,21 @@ void abort_connection(struct connection *c)
 int try_connection(struct connection *c)
 {
 	struct h_conn *hc = NULL;
+#ifdef PSP
+	if (c->psp_defer_until && get_time() < c->psp_defer_until) return 0;
+	if ((hc = is_host_on_list(c))) {
+		if (hc->conn >= psp_net_host_limit()) {
+			if (try_to_suspend_connection(c, hc->host)) return 0;
+			else return -1;
+		}
+	}
+	if (active_connections >= psp_net_connection_limit()) {
+		if (try_to_suspend_connection(c, NULL)) return 0;
+		else return -1;
+	}
+	run_connection(c);
+	return 1;
+#else
 	if ((hc = is_host_on_list(c))) {
 		if (hc->conn >= max_connections_to_host) {
 			if (try_to_suspend_connection(c, hc->host)) return 0;
@@ -484,6 +582,7 @@ int try_connection(struct connection *c)
 	}
 	run_connection(c);
 	return 1;
+#endif
 }
 
 #ifdef DEBUG
@@ -896,6 +995,13 @@ struct s_msg_dsc msg_dsc[] = {
 
 	{S_SSL_ERROR,		TEXT(T_SSL_ERROR)},
 	{S_NO_SSL,		TEXT(T_NO_SSL)},
+	/* Plain strings (not in the translation tables): _() passes them through. */
+	{S_SSL_CERT_NAME,	(unsigned char *)"Secure connection refused: the certificate does not match the site name"},
+	{S_SSL_CERT_UNTRUSTED,	(unsigned char *)"Secure connection refused: certificate not signed by a trusted authority"},
+	{S_SSL_CERT_DATE,	(unsigned char *)"Secure connection refused: certificate expired or not yet valid (check the PSP clock)"},
+	{S_SSL_PROTOCOL,	(unsigned char *)"Secure connection failed: no TLS version/cipher in common with the server"},
+	{S_SSL_NO_WORKER,	(unsigned char *)"Secure connection failed: could not start the TLS handshake thread"},
+	{S_SSL_PEER_CLOSED,	(unsigned char *)"Secure connection failed: the server closed the connection during handshake"},
 
 	{S_BLOCKED_URL,		TEXT(T_BLOCKED_URL)},
 	{S_NO_SMB_CLIENT,	TEXT(T_NO_SMB_CLIENT)},

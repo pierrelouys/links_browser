@@ -22,6 +22,15 @@
 #include <stdarg.h>
 
 
+/* D-pad hold-to-repeat: the action fires on press, and again every
+ * PSP_DPAD_REPEAT_US after PSP_DPAD_DELAY_US while the direction stays held. */
+#define PSP_DPAD_DELAY_US  350000UL
+#define PSP_DPAD_REPEAT_US  45000UL
+/* Square + analog page scrolling. */
+#define PSP_SCROLL_DEADZONE 24
+#define PSP_SCROLL_MIN_INTERVAL_US 33000UL
+#define PSP_SCROLL_MAX_PX_PER_SEC 1400.0f
+
 #define IS_BUTTON_PRESSED(i,b) (((i) & 0xFFFF) == (b)) /* i = read button mask b = expected match */
 
 #include <Screen.h>
@@ -92,6 +101,40 @@ volatile int pspgu_active=1;
 
 static volatile int in_gr_operation;
 
+/* ---- framebuffer lock ------------------------------------------------------
+ * The render thread samples the virtual framebuffer as a GPU texture, one
+ * quadrant at a time, while the browser (main) thread scrolls and draws into
+ * that same memory.  Without mutual exclusion a frame can capture the top
+ * half from before a scroll step and the bottom half from after it (the
+ * "screen split in half" glitch), or catch a half-restored software mouse
+ * cursor.  Every drawing operation (START_GR..END_GR) and every mouse
+ * redraw takes this lock, and the render thread holds it while it submits
+ * the four quadrant draws.  It is recursive because hide_mouse()/show_mouse()
+ * run inside drawing operations. */
+static SceUID s_gfxSema = -1;
+static volatile SceUID s_gfxOwner = 0;
+static int s_gfxDepth = 0;
+
+static void gfx_lock(void)
+{
+	SceUID me = sceKernelGetThreadId();
+	if (s_gfxSema < 0) return;
+	if (s_gfxOwner == me) { s_gfxDepth++; return; }
+	sceKernelWaitSema(s_gfxSema, 1, NULL);
+	s_gfxOwner = me;
+	s_gfxDepth = 1;
+}
+
+static void gfx_unlock(void)
+{
+	if (s_gfxSema < 0) return;
+	if (s_gfxOwner != sceKernelGetThreadId() || s_gfxDepth <= 0) return;
+	if (--s_gfxDepth == 0) {
+		s_gfxOwner = 0;
+		sceKernelSignalSema(s_gfxSema, 1);
+	}
+}
+
 /* mouse */
 static int mouse_x, mouse_y;		/* mouse pointer coordinates */
 static int mouse_black, mouse_white;
@@ -116,10 +159,11 @@ void psp_init();
 
 #define END_MOUSE if (mouse_hidden) show_mouse();
 
-#define START_GR in_gr_operation=1;
+#define START_GR gfx_lock(); in_gr_operation=1;
 #define END_GR	\
 		END_MOUSE\
-		in_gr_operation=0;
+		in_gr_operation=0;\
+		gfx_unlock();
 
 
 #define NUMBER_OF_DEVICES	1
@@ -636,7 +680,7 @@ static inline void redraw_mouse_sophisticated(void)
 	background_y=new_background_y;
 }
 
-static void redraw_mouse(void){
+static void redraw_mouse_locked(void){
 
 	if (!pspgu_active) return; /* We are not drawing */
 	if (mouse_x!=background_x||mouse_y!=background_y){
@@ -660,6 +704,13 @@ static void redraw_mouse(void){
 			background_y=mouse_y;
 		}
 	}
+}
+
+static void redraw_mouse(void)
+{
+	gfx_lock();
+	redraw_mouse_locked();
+	gfx_unlock();
 }
 
 void pspSetMouse(int x, int y)
@@ -692,6 +743,12 @@ void pspInputThread(void *)
 	static int input_trace_started = 0;
 	static unsigned int sample_count = 0;
 	static unsigned int consecutive_no_move = 0;
+	static int dpad_key = 0;
+	static unsigned long dpad_next_us = 0;
+	static float scroll_acc_x = 0.0f, scroll_acc_y = 0.0f;
+	static int square_scrolled = 0;
+	static unsigned long last_scroll_us = 0;
+	int square_scroll_mode;
 	int deltax = 0, deltay = 0;
 	int analog_active = 0;
 	int input_enabled = (g_PSPEnableInput == truE);
@@ -859,7 +916,50 @@ void pspInputThread(void *)
 				previous_lx = pad.Lx;
 				previous_ly = pad.Ly;
 			}
-			if (pad.Buttons & PSP_CTRL_LTRIGGER)
+			square_scroll_mode = (pad.Buttons & PSP_CTRL_SQUARE) && !(pad.Buttons & PSP_CTRL_SELECT);
+			if (square_scroll_mode)
+			{
+				/* Square held: the analog stick scrolls the page in all four
+				 * directions, wherever the cursor is.  Speed grows with the
+				 * square of the deflection for fine control near the center. */
+				float dt = sample_gap_us ? (float)sample_gap_us : 10000.0f;
+				int ax = (int)pad.Lx - 128, ay = (int)pad.Ly - 128;
+				float sx = 0.0f, sy = 0.0f, norm;
+				int mag;
+				if (dt > 50000.0f) dt = 50000.0f;
+				mag = (ax < 0 ? -ax : ax) - PSP_SCROLL_DEADZONE;
+				if (mag > 0) {
+					norm = (float)mag / (float)(127 - PSP_SCROLL_DEADZONE);
+					if (norm > 1.0f) norm = 1.0f;
+					sx = PSP_SCROLL_MAX_PX_PER_SEC * (0.15f * norm + 0.85f * norm * norm);
+					if (ax < 0) sx = -sx;
+				}
+				mag = (ay < 0 ? -ay : ay) - PSP_SCROLL_DEADZONE;
+				if (mag > 0) {
+					norm = (float)mag / (float)(127 - PSP_SCROLL_DEADZONE);
+					if (norm > 1.0f) norm = 1.0f;
+					sy = PSP_SCROLL_MAX_PX_PER_SEC * (0.15f * norm + 0.85f * norm * norm);
+					if (ay < 0) sy = -sy;
+				}
+				if (sx == 0.0f) scroll_acc_x = 0.0f;
+				if (sy == 0.0f) scroll_acc_y = 0.0f;
+				scroll_acc_x += sx * dt / 1000000.0f;
+				scroll_acc_y += sy * dt / 1000000.0f;
+				{
+					int ix = (int)scroll_acc_x, iy = (int)scroll_acc_y;
+					/* Each step copies the whole viewport in uncached memory, so
+					 * apply accumulated motion at most ~30 times per second;
+					 * doing it every 10 ms tick starved the main loop. */
+					if ((ix || iy) && sample_now_us - last_scroll_us >= PSP_SCROLL_MIN_INTERVAL_US) {
+						last_scroll_us = sample_now_us;
+						scroll_acc_x -= (float)ix;
+						scroll_acc_y -= (float)iy;
+						square_scrolled = 1;
+						psp_scroll_page(ix, iy);
+					}
+				}
+			}
+			else if (pad.Buttons & PSP_CTRL_LTRIGGER)
 			{
 				int old_row_offset = s_BbRowOffset;
 				int old_col_offset = s_BbColOffset;
@@ -941,6 +1041,29 @@ void pspInputThread(void *)
 			}
 
 
+			{
+				/* D-pad: act on press and keep repeating while held, so scrolling
+				 * does not require mashing the button. */
+				int m = (int)(pad.Buttons & 0xFFFF);
+				int rt = m & PSP_CTRL_RTRIGGER;
+				int dir = m & ~PSP_CTRL_RTRIGGER;
+				int key = 0;
+				if (dir == PSP_CTRL_UP) key = rt ? KBD_PAGE_UP : KBD_UP;
+				else if (dir == PSP_CTRL_DOWN) key = rt ? KBD_PAGE_DOWN : KBD_DOWN;
+				else if (dir == PSP_CTRL_LEFT) key = rt ? KBD_LEFT : '[';
+				else if (dir == PSP_CTRL_RIGHT) key = rt ? KBD_RIGHT : ']';
+				if (!key) {
+					dpad_key = 0;
+				} else if (key != dpad_key) {
+					dpad_key = key;
+					dpad_next_us = sample_now_us + PSP_DPAD_DELAY_US;
+					if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, key, 0);
+				} else if ((long)(sample_now_us - dpad_next_us) >= 0) {
+					dpad_next_us = sample_now_us + PSP_DPAD_REPEAT_US;
+					if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, key, 0);
+				}
+			}
+
 			if (latch.uiMake)
 			{
 				// Button Pressed
@@ -968,40 +1091,7 @@ void pspInputThread(void *)
 					if (current_virtual_device)
 						current_virtual_device->keyboard_handler(current_virtual_device, KBD_F10, fl);
 				}
-				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_DOWN))
-					{
-						//if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_DEL, fl);
-						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_DOWN, fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_DOWN | PSP_CTRL_RTRIGGER))
-					{
-						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_PAGE_DOWN, fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_UP))
-					{
-						//if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_INS, fl);
-						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_UP, fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_UP | PSP_CTRL_RTRIGGER))
-					{
-						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_PAGE_UP, fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_LEFT))
-					{
-						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, '[', fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_LEFT | PSP_CTRL_RTRIGGER))
-					{
-						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_LEFT, fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_RIGHT))
-					{
-						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, ']', fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_RIGHT | PSP_CTRL_RTRIGGER))
-					{
-						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_RIGHT, fl);
-					}
+				/* D-pad directions are handled on press with hold-to-repeat (see above). */
 					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_CROSS))
 					{
 						fl	= B_UP | B_LEFT;
@@ -1009,7 +1099,8 @@ void pspInputThread(void *)
 					}
 					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_SQUARE))
 					{
-						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_ESC, fl);
+						/* Square doubles as the scroll modifier: only a plain tap is Escape. */
+						if (!square_scrolled && current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_ESC, fl);
 					}
 					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_TRIANGLE))
 					{
@@ -1063,6 +1154,10 @@ void pspInputThread(void *)
 						}
 					}
 				oldButtonMask = 0;
+			}
+			if (!(pad.Buttons & PSP_CTRL_SQUARE)) {
+				square_scrolled = 0;
+				scroll_acc_x = scroll_acc_y = 0.0f;
 			}
 		}
 	}
@@ -1129,6 +1224,12 @@ int render_thread(SceSize args, void *argp)
 			unsigned long frame_gap_us = previous_frame_end_us ? frame_started_us - previous_frame_end_us : 0;
 			int frame_mouse_x = mouse_x, frame_mouse_y = mouse_y;
 			rendered_frames++;
+			/* Clear the flag BEFORE sampling the buffer: a change made while this
+			 * frame is built sets it again and gets its own frame.  Clearing it
+			 * after the swap (old code) lost such updates and left stale areas
+			 * on screen until something else made the buffer dirty. */
+			s_bbDirty = falsE;
+			gfx_lock();
 			if (frame_gap_us >= 50000UL)
 				psp_diag_log("GU_FRAME_GAP", "thread=%d frame=%u gap_us=%lu dirty=%d mouse=(%d,%d) virt=%dx%d",
 					(int)sceKernelGetThreadId(), rendered_frames, frame_gap_us, (int)s_bbDirty,
@@ -1252,12 +1353,12 @@ int render_thread(SceSize args, void *argp)
 				danzeff_render();
 			}
 			gScreen->EndList();
+			gfx_unlock();
 
 			/* flipping */
 			sceDisplayWaitVblankStart();
 			gScreen->SwapBuffers();
 
-			s_bbDirty = falsE;
 			{
 				unsigned long frame_elapsed_us = psp_diag_time_us() - frame_started_us;
 				if (frame_elapsed_us >= 30000UL)
@@ -1292,6 +1393,7 @@ extern "C" void psp_reset_graphic_mode()
 	{
 		/* GU Set up code: */
 		psp_init();
+		if (s_gfxSema < 0) s_gfxSema = sceKernelCreateSema("Links2Gfx", 0, 1, 1, NULL);
 		gu_data.virtbuffer    = (unsigned char*)(CacheMask | (uintptr_t)valloc(gu_data.virtframesize));
 		is_first_time = 0;
 	}

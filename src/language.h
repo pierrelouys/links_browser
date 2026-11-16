@@ -526,9 +526,4 @@
 #define T_HK_BLOCK_URL    518	
 #define T_HK_BLOCK_LIST    519	
 
-#ifdef PSP
-	#define T_UTF_8_IO	  520
-	#define T__N_TEXTS    521
-#else
-	#define T__N_TEXTS    520	
-#endif
+#define T__N_TEXTS    520	
