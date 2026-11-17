@@ -30,6 +30,69 @@ extern int psp_tls_worker_init(void);
 extern void psp_tls_worker_shutdown(void);
 #endif
 
+/* Register a dedicated callback thread so the PSP HOME/Exit Game dialog is
+ * available while Links is running.  Selecting "Yes" in that dialog invokes
+ * the callback below; cancelling the dialog leaves Links running normally. */
+static int links2_exit_callback(int arg1, int arg2, void *common)
+{
+    (void)arg1;
+    (void)arg2;
+    (void)common;
+    psp_diag_log("EXIT", "HOME exit confirmed; calling sceKernelExitGame");
+    sceKernelExitGame();
+    return 0;
+}
+
+static int links2_exit_callback_thread(SceSize args, void *argp)
+{
+    int callback_id;
+    int result;
+    (void)args;
+    (void)argp;
+
+    callback_id = sceKernelCreateCallback("Links2ExitCallback",
+        links2_exit_callback, NULL);
+    if (callback_id < 0) {
+        psp_diag_log("EXIT", "sceKernelCreateCallback failed result=%08X",
+            (unsigned int)callback_id);
+        return 0;
+    }
+
+    result = sceKernelRegisterExitCallback(callback_id);
+    psp_diag_log("EXIT", "sceKernelRegisterExitCallback callback=%d result=%08X",
+        callback_id, (unsigned int)result);
+    if (result < 0) {
+        sceKernelDeleteCallback(callback_id);
+        return 0;
+    }
+
+    sceKernelSleepThreadCB();
+    return 0;
+}
+
+static int links2_setup_exit_callback(void)
+{
+    SceUID thread_id;
+    int result;
+
+    thread_id = sceKernelCreateThread("Links2ExitCB",
+        links2_exit_callback_thread, 0x11, 0x1000, 0, NULL);
+    if (thread_id < 0) {
+        psp_diag_log("EXIT", "sceKernelCreateThread failed result=%08X",
+            (unsigned int)thread_id);
+        return thread_id;
+    }
+
+    result = sceKernelStartThread(thread_id, 0, NULL);
+    psp_diag_log("EXIT", "exit callback thread=%d start_result=%08X",
+        (int)thread_id, (unsigned int)result);
+    if (result < 0) {
+        sceKernelDeleteThread(thread_id);
+        return result;
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     static const char *browser_argv[] = {
@@ -41,6 +104,10 @@ int main(int argc, char *argv[])
 
     pspDebugScreenInit();
     psp_diag_init();
+    /* Register HOME before Wi-Fi/TLS initialization so the system exit menu
+     * remains available even if startup or a later network operation stalls. */
+    psp_diag_log("EXIT", "setting up PSP HOME exit callback");
+    links2_setup_exit_callback();
     /* Keep the PSP debug screen available for the startup/network progress
      * messages.  Structured diagnostics still go to links2.log directly. */
     pspDebugScreenPrintf("Links2 PSP\nInitializing TLS and network...\n");
