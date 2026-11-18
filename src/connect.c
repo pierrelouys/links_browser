@@ -58,6 +58,9 @@ void close_socket(int *s)
 	if (*s == -1) return;
 	close(*s);
 	set_handlers(*s, NULL, NULL, NULL, NULL);
+#ifdef PSP
+	psp_network_diag_socket_close(*s);
+#endif
 	*s = -1;
 }
 
@@ -86,6 +89,18 @@ void make_connection(struct connection *c, int port, int *sock, void (*func)(str
 	}
 	PSP_NET_LOG("[Links2 NET] begin url=%s host=%s port=%d\n",
 		c->url, host, port);
+#ifdef PSP
+	c->psp_net_started_us = psp_diag_time_us();
+	c->psp_net_last_progress_us = c->psp_net_started_us;
+	c->psp_net_dns_done_us = 0;
+	c->psp_net_last_diag_us = 0;
+	c->psp_net_stage = 1;
+	c->psp_net_dns_ok = 0;
+	c->psp_net_tcp_ok = 0;
+	c->psp_net_tcp_attempted = 0;
+	c->psp_net_connect_error = 0;
+	c->psp_net_failure_logged = 0;
+#endif
 	b = mem_alloc(sizeof(struct conn_info));
 	b->func = func;
 	b->sock = sock;
@@ -271,6 +286,8 @@ static void psp_ssl_handshake_result(struct connection *c,
     struct conn_info *b, int fd, int result, int error)
 {
     if (result == WOLFSSL_SUCCESS) {
+        c->psp_net_stage = 4;
+        c->psp_net_last_progress_us = psp_diag_time_us();
         psp_diag_log("TLS_HANDSHAKE", "success host=%s version=%s cipher=%s fd=%d",
             c->url, wolfSSL_get_version(c->ssl), wolfSSL_get_cipher(c->ssl), fd);
 #ifdef HAVE_ALPN
@@ -511,6 +528,7 @@ static void psp_ssl_begin(struct connection *c)
 {
     struct conn_info *b = (struct conn_info *)c->buffer;
     unsigned char *host;
+    c->psp_net_stage = 3;
     if (!b || !b->sock) {
         psp_diag_log("TLS_HANDSHAKE", "cannot start without connection info");
         setcstate(c, S_SSL_ERROR);
@@ -600,6 +618,10 @@ void dns_found(struct connection *c, int state)
 		((unsigned char *)&b->addr)[2], ((unsigned char *)&b->addr)[3],
 		(unsigned int)b->addr, b->port);
 	if (state) {
+#ifdef PSP
+		c->psp_net_stage = 1;
+		c->psp_net_last_progress_us = psp_diag_time_us();
+#endif
 		setcstate(c, S_NO_DNS);
 		abort_connection(c);
 		return;
@@ -615,6 +637,12 @@ void dns_found(struct connection *c, int state)
 		abort_connection(c);
 		return;
 	}
+#ifdef PSP
+	c->psp_net_dns_ok = 1;
+	c->psp_net_dns_done_us = psp_diag_time_us();
+	c->psp_net_last_progress_us = c->psp_net_dns_done_us;
+	c->psp_net_stage = 2;
+#endif
 	if ((s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) == -1) {
 		int saved_errno = errno;
 		PSP_NET_LOG("[Links2 NET] socket failed errno=%d (%s) url=%s\n",
@@ -625,17 +653,40 @@ void dns_found(struct connection *c, int state)
 	}
 	*b->sock = s;
 	PSP_NET_LOG("[Links2 NET] socket created fd=%d url=%s\n", s, c->url);
-	{
-		int flags = fcntl(s, F_GETFL, 0);
-		int nonblock_result = (flags < 0) ? -1 : fcntl(s, F_SETFL, flags | O_NONBLOCK);
 #ifdef PSP
-		int nonblock_errno = errno;
+	psp_network_diag_socket_open(s, (const char *)c->url);
+	psp_network_diag_socket_target(s, (unsigned int)b->addr, b->port,
+		(const char *)c->url);
+#endif
+	{
+		int flags;
+		int nonblock_result;
+#ifdef PSP
+		int nonblock_errno = 0;
+#endif
+		errno = 0;
+		flags = fcntl(s, F_GETFL, 0);
+		if (flags < 0) {
+			nonblock_result = -1;
+#ifdef PSP
+			nonblock_errno = errno;
+#endif
+		} else {
+			errno = 0;
+			nonblock_result = fcntl(s, F_SETFL, flags | O_NONBLOCK);
+#ifdef PSP
+			if (nonblock_result < 0) nonblock_errno = errno;
+#endif
+		}
+#ifdef PSP
 		PSP_NET_LOG("[Links2 NET] nonblock setup fd=%d flags=%d result=%d errno=%d url=%s\n",
 			s, flags, nonblock_result, nonblock_errno, c->url);
 		/* A socket left in blocking mode would make connect()/recv() freeze the
 		 * whole browser, so a failed fcntl() (ENOMEM/ENOBUFS under network buffer
 		 * pressure in the log) must fail this attempt instead of being ignored. */
 		if (nonblock_result < 0) {
+			psp_network_diag_socket_error("fcntl-nonblock", s, nonblock_result,
+				nonblock_errno, sceNetInetGetErrno(), 0, (const char *)c->url);
 			setcstate(c, nonblock_errno > 0 ? -nonblock_errno : -ENOBUFS);
 			retry_connection(c);
 			return;
@@ -648,6 +699,9 @@ void dns_found(struct connection *c, int state)
 	b->sa.sin_family = PF_INET;
 	b->sa.sin_addr.s_addr = b->addr;
 	b->sa.sin_port = htons(b->port);
+#ifdef PSP
+	c->psp_net_tcp_attempted = 1;
+#endif
 	if (connect(s, (struct sockaddr *)&b->sa, sizeof b->sa)) {
 		int connect_errno = errno;
 		int connect_pending = (connect_errno == EALREADY ||
@@ -658,6 +712,11 @@ void dns_found(struct connection *c, int state)
 		PSP_NET_LOG("[Links2 NET] connect result=-1 errno=%d (%s) pending=%d fd=%d url=%s\n",
 			connect_errno, strerror(connect_errno), connect_pending, s, c->url);
 		if (!connect_pending) {
+#ifdef PSP
+			c->psp_net_connect_error = connect_errno;
+			psp_network_diag_socket_error("connect", s, -1, connect_errno,
+				sceNetInetGetErrno(), 0, (const char *)c->url);
+#endif
 			setcstate(c, -connect_errno);
 			retry_connection(c);
 			return;
@@ -672,6 +731,16 @@ void dns_found(struct connection *c, int state)
 		PSP_NET_LOG("[Links2 NET] connect pending; waiting for completion fd=%d errno=%d url=%s\n",
 			s, connect_errno, c->url);
 	} else {
+#ifdef PSP
+		c->psp_net_tcp_ok = 1;
+		psp_network_diag_socket_probe("tcp-connect-immediate", s, (const char *)c->url);
+		c->psp_net_last_progress_us = psp_diag_time_us();
+#ifdef HAVE_SSL
+		c->psp_net_stage = c->ssl ? 3 : 4;
+#else
+		c->psp_net_stage = 4;
+#endif
+#endif
 #ifdef HAVE_SSL
 		if (c->ssl) {
 #ifdef PSP
@@ -774,14 +843,31 @@ void connected(struct connection *c)
 	}
 #endif
 	if (err > 0) {
+#ifdef PSP
+		c->psp_net_connect_error = err;
+#endif
 		PSP_NET_LOG("[Links2 NET] asynchronous connect failed fd=%d error=%d (%s) url=%s\n",
 			fd, err, strerror(err), c->url);
+#ifdef PSP
+		psp_network_diag_socket_error("connect-completion", fd, -1, err,
+			sceNetInetGetErrno(), 0, (const char *)c->url);
+#endif
 		setcstate(c, -err);
 		retry_connection(c);
 	}
 	else {
 		PSP_NET_LOG("[Links2 NET] TCP connect completed fd=%d url=%s\n",
 			fd, c->url);
+#ifdef PSP
+		psp_network_diag_socket_probe("tcp-connect-completed", fd, (const char *)c->url);
+		c->psp_net_tcp_ok = 1;
+		c->psp_net_last_progress_us = psp_diag_time_us();
+#ifdef HAVE_SSL
+		c->psp_net_stage = c->ssl ? 3 : 4;
+#else
+		c->psp_net_stage = 4;
+#endif
+#endif
 #ifdef HAVE_SSL
 		if (c->ssl) {
 #ifdef PSP
@@ -824,6 +910,10 @@ void write_select(struct connection *c)
 {
 	struct write_buffer *wb;
 	int wr;
+#ifdef PSP
+	int ssl_io_errno = 0;
+	int ssl_io_stack_errno = 0;
+#endif
 	if (!(wb = c->buffer)) {
 		internal("write socket has no buffer");
 		setcstate(c, S_INTERNAL);
@@ -848,8 +938,18 @@ void write_select(struct connection *c)
 
 #ifdef HAVE_SSL
 	if(c->ssl) {
-		if ((wr = SSL_write(c->ssl, wb->data + wb->pos, wb->len - wb->pos)) <= 0) {
+#ifdef PSP
+		errno = 0;
+#endif
+		wr = SSL_write(c->ssl, wb->data + wb->pos, wb->len - wb->pos);
+#ifdef PSP
+		if (wr <= 0) ssl_io_errno = errno;
+#endif
+		if (wr <= 0) {
 			int err = SSL_get_error(c->ssl, wr);
+#ifdef PSP
+			ssl_io_stack_errno = sceNetInetGetErrno();
+#endif
 			if (err == SSL_ERROR_WANT_WRITE) {
 #ifdef PSP
 				set_handlers(wb->sock, NULL, (void (*)(void *))write_select, NULL, c);
@@ -870,8 +970,11 @@ void write_select(struct connection *c)
 			}
 			{
 #ifdef PSP
-				psp_diag_log("TLS_IO", "SSL_write failed fd=%d result=%d wolfssl_error=%d host_url=%s",
-					wb->sock, wr, err, c->url ? (const char *)c->url : "(null)");
+				psp_diag_log("TLS_IO", "SSL_write failed fd=%d result=%d wolfssl_error=%d errno=%d stack_errno=%d host_url=%s",
+					wb->sock, wr, err, ssl_io_errno, ssl_io_stack_errno,
+					c->url ? (const char *)c->url : "(null)");
+				psp_network_diag_socket_error("ssl-write", wb->sock, wr,
+					ssl_io_errno, ssl_io_stack_errno, wb->len - wb->pos, (const char *)c->url);
 				setcstate(c, S_SSL_ERROR);
 				abort_connection(c);
 #else
@@ -883,6 +986,7 @@ void write_select(struct connection *c)
 			}
 		}
 #ifdef PSP
+		psp_network_diag_socket_success("ssl-write", wb->sock, wr);
 		psp_diag_log("TLS_IO", "SSL_write fd=%d bytes=%d url=%s", wb->sock, wr, c->url);
 #endif
 	} else
@@ -905,12 +1009,23 @@ void write_select(struct connection *c)
 			}
 			if (wr) PSP_NET_LOG("[Links2 NET] write failed result=%d errno=%d url=%s\n",
 				wr, write_errno, c->url);
+#ifdef PSP
+			if (wr < 0) psp_network_diag_socket_error("plain-send", wb->sock,
+				wr, write_errno, sceNetInetGetErrno(), wb->len - wb->pos, (const char *)c->url);
+#endif
 			setcstate(c, wr ? -write_errno : S_CANT_WRITE);
 			retry_connection(c);
 			return;
 		}
 
 	/*printf("wr: %d\n", wr);*/
+#ifdef PSP
+	if (wr > 0) {
+		psp_network_diag_socket_success("plain-send", wb->sock, wr);
+		c->psp_net_stage = 4;
+		c->psp_net_last_progress_us = psp_diag_time_us();
+	}
+#endif
 	if ((wb->pos += wr) == wb->len) {
 		void (*f)(struct connection *) = wb->done;
 		c->buffer = NULL;
@@ -953,6 +1068,10 @@ void read_select(struct connection *c)
 {
 	struct read_buffer *rb;
 	int rd;
+#ifdef PSP
+	int ssl_io_errno = 0;
+	int ssl_io_stack_errno = 0;
+#endif
 	if (!(rb = c->buffer)) {
 		internal("read socket has no buffer");
 		setcstate(c, S_INTERNAL);
@@ -975,8 +1094,18 @@ void read_select(struct connection *c)
 
 #ifdef HAVE_SSL
 	if(c->ssl) {
-		if ((rd = SSL_read(c->ssl, rb->data + rb->len, READ_SIZE)) <= 0) {
+#ifdef PSP
+		errno = 0;
+#endif
+		rd = SSL_read(c->ssl, rb->data + rb->len, READ_SIZE);
+#ifdef PSP
+		if (rd <= 0) ssl_io_errno = errno;
+#endif
+		if (rd <= 0) {
 			int err = SSL_get_error(c->ssl, rd);
+#ifdef PSP
+			ssl_io_stack_errno = sceNetInetGetErrno();
+#endif
 			if (err == SSL_ERROR_WANT_READ) {
 				read_from_socket(c, rb->sock, rb, rb->done);
 				return;
@@ -996,8 +1125,11 @@ void read_select(struct connection *c)
 				return;
 			}
 #ifdef PSP
-			psp_diag_log("TLS_IO", "SSL_read failed fd=%d result=%d wolfssl_error=%d host_url=%s",
-				rb->sock, rd, err, c->url ? (const char *)c->url : "(null)");
+			psp_diag_log("TLS_IO", "SSL_read failed fd=%d result=%d wolfssl_error=%d errno=%d stack_errno=%d host_url=%s",
+				rb->sock, rd, err, ssl_io_errno, ssl_io_stack_errno,
+				c->url ? (const char *)c->url : "(null)");
+			psp_network_diag_socket_error("ssl-read", rb->sock, rd,
+				ssl_io_errno, ssl_io_stack_errno, READ_SIZE, (const char *)c->url);
 			setcstate(c, S_SSL_ERROR);
 			abort_connection(c);
 #else
@@ -1009,6 +1141,7 @@ void read_select(struct connection *c)
 			return;
 		}
 #ifdef PSP
+		psp_network_diag_socket_success("ssl-read", rb->sock, rd);
 		psp_diag_log("TLS_IO", "SSL_read fd=%d bytes=%d url=%s", rb->sock, rd, c->url);
 #endif
 	} else
@@ -1036,11 +1169,22 @@ void read_select(struct connection *c)
 			}
 			if (rd) PSP_NET_LOG("[Links2 NET] read failed result=%d errno=%d url=%s\n",
 				rd, read_errno, c->url);
+#ifdef PSP
+			if (rd < 0) psp_network_diag_socket_error("plain-recv", rb->sock,
+				rd, read_errno, sceNetInetGetErrno(), READ_SIZE, (const char *)c->url);
+#endif
 			setcstate(c, rd ? -read_errno : S_CANT_READ);
 			/*mem_free(rb);*/
 			retry_connection(c);
 			return;
 		}
+#ifdef PSP
+	if (rd > 0) {
+		psp_network_diag_socket_success("plain-recv", rb->sock, rd);
+		c->psp_net_stage = 4;
+		c->psp_net_last_progress_us = psp_diag_time_us();
+	}
+#endif
 	log_data(rb->data + rb->len, rd);
 	rb->len += rd;
 	rb->done(c, rb);

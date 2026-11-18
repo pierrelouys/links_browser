@@ -22,7 +22,6 @@ PSP_HEAP_SIZE_KB(-2048);
 PSP_HEAP_THRESHOLD_SIZE_KB(1024);
 
 extern int main_loop(int argc, const char **argv);
-extern int psp_network_init(void);
 extern void psp_network_shutdown(void);
 extern void psp_reap_all_background_threads(void);
 #ifdef HAVE_SSL
@@ -110,8 +109,8 @@ int main(int argc, char *argv[])
     links2_setup_exit_callback();
     /* Keep the PSP debug screen available for the startup/network progress
      * messages.  Structured diagnostics still go to links2.log directly. */
-    pspDebugScreenPrintf("Links2 PSP\nInitializing TLS and network...\n");
-    psp_diag_log("BOOT", "build=2026-11-15-network-recovery-r6 entry argc=%d", argc);
+    pspDebugScreenPrintf("Links2 PSP\nInitializing TLS...\n");
+    psp_diag_log("BOOT", "build=2026-11-17-084753-base-074152-later-network-diagnostics entry argc=%d", argc);
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 
@@ -125,13 +124,6 @@ int main(int argc, char *argv[])
         psp_diag_log("TLS_INIT", "psp_tls_worker_init result=%d", psp_tls_worker_init());
     }
 #endif
-    psp_diag_log("BOOT", "before network free=%d max=%d",
-        sceKernelTotalFreeMemSize(), sceKernelMaxFreeMemSize());
-    {
-        int net_result = psp_network_init();
-        psp_diag_log("NET_INIT", "psp_network_init result=%d", net_result);
-        pspDebugScreenPrintf("Network: %s\n", net_result == 0 ? "connected" : "offline");
-    }
     psp_diag_log("BOOT", "before main_loop free=%d max=%d",
         sceKernelTotalFreeMemSize(), sceKernelMaxFreeMemSize());
     psp_memory_init();

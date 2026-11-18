@@ -26,6 +26,146 @@ struct list_head h_conns = {&h_conns, &h_conns};
 
 struct list_head keepalive_connections = {&keepalive_connections, &keepalive_connections};
 
+#ifdef PSP
+#define PSP_NETDIAG_INTERVAL_MS 5000
+#define PSP_NETDIAG_STALL_US 15000000UL
+#define PSP_NETDIAG_REPEAT_US 30000000UL
+#define PSP_NETDIAG_FAST_DNS_US 50000UL
+static int psp_netdiag_timer = -1;
+static unsigned long psp_netdiag_last_http_success_us;
+static unsigned int psp_netdiag_blackhole_failures;
+
+static const char *psp_netdiag_stage_name(int stage)
+{
+	switch (stage) {
+		case 1: return "DNS";
+		case 2: return "TCP";
+		case 3: return "TLS";
+		case 4: return "IO";
+		default: return "unknown";
+	}
+}
+
+static void psp_netdiag_note_terminal_failure(struct connection *c)
+{
+	unsigned long now, dns_us, success_age;
+	char success_age_text[24];
+	int fd;
+	if (!c || c->psp_net_failure_logged || c->state == S_INTERRUPTED) return;
+	c->psp_net_failure_logged = 1;
+	now = psp_diag_time_us();
+	fd = c->sock1 >= 0 ? c->sock1 : c->sock2;
+
+	/* Capture terminal failures after the TCP layer accepted a socket too; the
+	 * earlier diagnostic only counted pre-TCP connect failures and missed the
+	 * repeated TLS send/ENOTCONN failures seen in the latest run. */
+	if (c->psp_net_tcp_ok && c->psp_net_stage >= 3) {
+		success_age = psp_netdiag_last_http_success_us ?
+			now - psp_netdiag_last_http_success_us : 0;
+		if (psp_netdiag_last_http_success_us)
+			snprintf(success_age_text, sizeof(success_age_text), "%lu", success_age / 1000000UL);
+		else
+			strcpy(success_age_text, "never");
+		psp_diag_log("NETDIAG",
+			"terminal-request-failure stage=%s fd=%d state=%d tries=%d age_us=%lu idle_us=%lu tcp_connected=1 last_http_success_age_s=%s url=%s",
+			psp_netdiag_stage_name(c->psp_net_stage), fd, c->state, c->tries,
+			c->psp_net_started_us ? now - c->psp_net_started_us : 0,
+			c->psp_net_last_progress_us ? now - c->psp_net_last_progress_us : 0,
+			success_age_text, c->url ? (const char *)c->url : "(null)");
+		psp_network_log_state("terminal-request-failure");
+		return;
+	}
+
+	if (!c->psp_net_dns_ok || c->psp_net_tcp_ok || !c->psp_net_tcp_attempted ||
+		c->psp_net_stage != 2 || !c->psp_net_started_us || !c->psp_net_dns_done_us) return;
+	dns_us = c->psp_net_dns_done_us - c->psp_net_started_us;
+	if (dns_us > PSP_NETDIAG_FAST_DNS_US) return;
+	psp_netdiag_blackhole_failures++;
+	success_age = psp_netdiag_last_http_success_us ?
+		now - psp_netdiag_last_http_success_us : 0;
+	if (psp_netdiag_last_http_success_us)
+		snprintf(success_age_text, sizeof(success_age_text), "%lu", success_age / 1000000UL);
+	else
+		strcpy(success_age_text, "never");
+	psp_diag_log("NETDIAG",
+		"TCP black-hole candidate failure_streak=%u dns_us=%lu tcp_attempted=1 tcp_connected=0 connect_errno=%d age_us=%lu last_http_success_age_s=%s state=%d url=%s",
+		psp_netdiag_blackhole_failures, dns_us, c->psp_net_connect_error,
+		now - c->psp_net_started_us, success_age_text,
+		c->state, c->url ? (const char *)c->url : "(null)");
+	psp_network_log_state("tcp-black-hole-candidate");
+	if (psp_netdiag_blackhole_failures >= 3)
+		psp_diag_log("NETDIAG", "suspected network black-hole: %u fast-DNS requests failed before TCP establishment",
+			psp_netdiag_blackhole_failures);
+}
+
+static void psp_netdiag_timer_fn(void *unused)
+{
+	struct connection *c;
+	unsigned long now = psp_diag_time_us();
+	int logged = 0;
+	(void)unused;
+	psp_netdiag_timer = -1;
+
+	foreach(c, queue) {
+		unsigned long idle_us;
+		unsigned long age_us;
+		if (!c->running || c->state == S_WAIT || !c->psp_net_started_us ||
+			!c->psp_net_last_progress_us || c->state < 0)
+			continue;
+		idle_us = now - c->psp_net_last_progress_us;
+		if (idle_us < PSP_NETDIAG_STALL_US) continue;
+		if (c->psp_net_last_diag_us &&
+			now - c->psp_net_last_diag_us < PSP_NETDIAG_REPEAT_US) continue;
+		age_us = now - c->psp_net_started_us;
+		psp_diag_log("NETDIAG",
+			"stalled-request stage=%s state=%d fd=%d age_us=%lu no_progress_us=%lu dns_ok=%d dns_elapsed_us=%lu tcp_attempted=%d tcp_ok=%d connect_errno=%d tries=%d url=%s",
+			psp_netdiag_stage_name(c->psp_net_stage), c->state,
+			c->sock1 >= 0 ? c->sock1 : c->sock2,
+			age_us, idle_us, c->psp_net_dns_ok,
+			c->psp_net_dns_done_us && c->psp_net_started_us ?
+			c->psp_net_dns_done_us - c->psp_net_started_us : 0,
+			c->psp_net_tcp_attempted, c->psp_net_tcp_ok,
+			c->psp_net_connect_error, c->tries,
+			c->url ? (const char *)c->url : "(null)");
+		c->psp_net_last_diag_us = now;
+		logged = 1;
+	}
+	if (logged) psp_network_log_state("stalled-request");
+	if (psp_netdiag_timer < 0)
+		psp_netdiag_timer = install_timer(PSP_NETDIAG_INTERVAL_MS, psp_netdiag_timer_fn, NULL);
+}
+
+void psp_network_diag_start(void)
+{
+	if (psp_netdiag_timer < 0)
+		psp_netdiag_timer = install_timer(PSP_NETDIAG_INTERVAL_MS, psp_netdiag_timer_fn, NULL);
+	psp_network_diag_watchdog_start();
+	psp_diag_log("NETDIAG", "passive browser-loop observation started interval_ms=%d stall_threshold_ms=%lu repeat_ms=%lu; independent resolver/APCTL watchdog enabled",
+		PSP_NETDIAG_INTERVAL_MS, PSP_NETDIAG_STALL_US / 1000UL,
+		PSP_NETDIAG_REPEAT_US / 1000UL);
+}
+
+void psp_network_diag_stop(void)
+{
+	if (psp_netdiag_timer >= 0) {
+		kill_timer(psp_netdiag_timer);
+		psp_netdiag_timer = -1;
+	}
+	psp_network_diag_watchdog_stop();
+	psp_diag_log("NETDIAG", "passive browser-loop and independent network observation stopped");
+}
+
+void psp_network_diag_http_success(const char *url)
+{
+	unsigned long now = psp_diag_time_us();
+	if (psp_netdiag_blackhole_failures)
+		psp_diag_log("NETDIAG", "HTTP success after black-hole candidates=%u; reset failure streak url=%s",
+			psp_netdiag_blackhole_failures, url ? url : "(null)");
+	psp_netdiag_blackhole_failures = 0;
+	psp_netdiag_last_http_success_us = now;
+}
+#endif
+
 /* prototypes */
 int connection_disappeared(struct connection *, tcount);
 struct h_conn *is_host_on_list(struct connection *);
@@ -528,6 +668,9 @@ void retry_connection(struct connection *c)
 #endif
 	interrupt_connection(c);
 	if (!is_connection_restartable(c)) {
+#ifdef PSP
+		psp_netdiag_note_terminal_failure(c);
+#endif
 		/*send_connection_info(c);*/
 		del_connection(c);
 #ifdef DEBUG
@@ -543,6 +686,9 @@ void retry_connection(struct connection *c)
 
 void abort_connection(struct connection *c)
 {
+#ifdef PSP
+	psp_netdiag_note_terminal_failure(c);
+#endif
 	if (c->running) interrupt_connection(c);
 	/*send_connection_info(c);*/
 	del_connection(c);

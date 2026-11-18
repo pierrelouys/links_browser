@@ -289,25 +289,35 @@ static int tls_io_recv(WOLFSSL *ssl, char *buffer, int length, void *context)
     /* Use the same POSIX socket API family as socket(), connect(), select(),
      * and Links' read/write event loop. Mixing sceNetInet* calls with newlib
      * descriptors can produce EBADF on PSP even for a connected socket. */
+    errno = 0;
     result = (int)recv(fd, buffer, (size_t)length, 0);
-    if (result > 0) { tls_transient_run = 0; return result; }
+    if (result > 0) {
+        tls_transient_run = 0;
+        psp_network_diag_socket_success("tls-recv", fd, result);
+        return result;
+    }
     if (result == 0) return WOLFSSL_CBIO_ERR_CONN_CLOSE;
     error = errno;
-    if (error == ECONNRESET) return WOLFSSL_CBIO_ERR_CONN_RST;
-    if (error == ETIMEDOUT) return WOLFSSL_CBIO_ERR_TIMEOUT;
     {
         int stack_errno = sceNetInetGetErrno();
         if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) {
             tls_transient_run = 0;
             return WOLFSSL_CBIO_ERR_WANT_READ;
         }
+        if (error == 128 || stack_errno == 128 ||
+            (!tls_errno_is_transient(error) && !tls_errno_is_transient(stack_errno)) ||
+            error == ECONNRESET || error == ETIMEDOUT)
+            psp_network_diag_socket_error("tls-recv", fd, result, error,
+                stack_errno, length, NULL);
+        if (error == ECONNRESET) return WOLFSSL_CBIO_ERR_CONN_RST;
+        if (error == ETIMEDOUT) return WOLFSSL_CBIO_ERR_TIMEOUT;
         if (tls_errno_is_transient(error) || tls_errno_is_transient(stack_errno)) {
             if (!tls_transient_note("recv", fd, error, stack_errno))
                 return WOLFSSL_CBIO_ERR_WANT_READ;
         }
         /* Not noisy: this is a real failure and its errno was the missing
          * piece when diagnosing first-connection handshake errors. */
-        psp_diag_log("TLS_ERR", "recv fd=%d errno=%d stack_errno=%d", fd, error, stack_errno);
+        psp_diag_log("TLS_ERR", "recv fd=%d result=%d errno=%d stack_errno=%d", fd, result, error, stack_errno);
     }
     return WOLFSSL_CBIO_ERR_GENERAL;
 }
@@ -324,21 +334,31 @@ static int tls_io_send(WOLFSSL *ssl, char *buffer, int length, void *context)
     fd = (int)(uintptr_t)context;
     if (fd < 0) return WOLFSSL_CBIO_ERR_GENERAL;
     /* Keep wolfSSL I/O on the same descriptor/API namespace as Links. */
+    errno = 0;
     result = (int)send(fd, buffer, (size_t)length, 0);
-    if (result >= 0) { tls_transient_run = 0; return result; }
+    if (result >= 0) {
+        tls_transient_run = 0;
+        if (result > 0) psp_network_diag_socket_success("tls-send", fd, result);
+        return result;
+    }
     error = errno;
-    if (error == EPIPE || error == ECONNRESET) return WOLFSSL_CBIO_ERR_CONN_RST;
     {
         int stack_errno = sceNetInetGetErrno();
         if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) {
             tls_transient_run = 0;
             return WOLFSSL_CBIO_ERR_WANT_WRITE;
         }
+        if (error == 128 || stack_errno == 128 ||
+            (!tls_errno_is_transient(error) && !tls_errno_is_transient(stack_errno)) ||
+            error == EPIPE || error == ECONNRESET)
+            psp_network_diag_socket_error("tls-send", fd, result, error,
+                stack_errno, length, NULL);
+        if (error == EPIPE || error == ECONNRESET) return WOLFSSL_CBIO_ERR_CONN_RST;
         if (tls_errno_is_transient(error) || tls_errno_is_transient(stack_errno)) {
             if (!tls_transient_note("send", fd, error, stack_errno))
                 return WOLFSSL_CBIO_ERR_WANT_WRITE;
         }
-        psp_diag_log("TLS_ERR", "send fd=%d errno=%d stack_errno=%d", fd, error, stack_errno);
+        psp_diag_log("TLS_ERR", "send fd=%d result=%d errno=%d stack_errno=%d", fd, result, error, stack_errno);
     }
     return WOLFSSL_CBIO_ERR_GENERAL;
 }
