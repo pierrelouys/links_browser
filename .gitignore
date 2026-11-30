@@ -6,3 +6,4 @@ EBOOT.PBP
 PBOOT.PBP
 Links2_strip.elf
 dist/
+netfront_ui/

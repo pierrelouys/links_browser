@@ -8,6 +8,7 @@
 #include "psp_diag.h"
 #include "psp_memory.h"
 #include "psp_oom.h"
+#include "psp_nf_ui.h"
 #endif
 
 struct list_head downloads = {&downloads, &downloads};
@@ -225,35 +226,24 @@ void _print_screen_status(struct terminal *term, struct session *ses)
 			mem_free(m);
 		}
 #ifdef G
+#ifdef PSP
+	} else {
+		/* NetFront-style bars: the title bar is drawn with the document,
+		 * the status/progress bar here. */
+		psp_nf_draw_top_bar(term, ses);
+		psp_nf_draw_bottom_bar(term, ses);
+	}
+#else
 	} else {
 		int l = 0;
 		int status_y = term->y - G_BFU_FONT_SIZE;
-#ifdef PSP
-		unsigned int available_bytes;
-#endif
 		if (ses->st) g_print_text(drv, term->dev, 0, status_y, bfu_style_wb_mono, ses->st, &l);
-#ifdef PSP
-		if (psp_memory_get_available(&available_bytes)) {
-			unsigned char memory_text[16];
-			unsigned int tenths = (available_bytes * 10U + 524288U) / 1048576U;
-			int memory_width, memory_x;
-			snprintf((char *)memory_text, sizeof(memory_text), "%u.%u MB",
-				tenths / 10U, tenths % 10U);
-			memory_width = g_text_width(bfu_style_wb_mono, memory_text);
-			memory_x = term->x - memory_width;
-			if (memory_x < 0) memory_x = 0;
-			drv->fill_area(term->dev, memory_x < l ? memory_x : l,
-				status_y, term->x, term->y, bfu_bg_color);
-			g_print_text(drv, term->dev, memory_x, status_y,
-				bfu_style_wb_mono, memory_text, NULL);
-		} else {
-			drv->fill_area(term->dev, l, status_y, term->x, term->y, bfu_bg_color);
-		}
-#else
 		drv->fill_area(term->dev, l, status_y, term->x, term->y, bfu_bg_color);
-#endif
-#endif
 	}
+#endif
+#else
+	}
+#endif
 }
 
 void print_screen_status(struct session *ses)
@@ -264,16 +254,18 @@ void print_screen_status(struct session *ses)
 		/*debug("%s - %s", ses->st_old, ses->st);
 		debug("clip: %d.%d , %d.%d", ses->term->dev->clip.x1, ses->term->dev->clip.y1, ses->term->dev->clip.x2, ses->term->dev->clip.y2);
 		debug("size: %d.%d , %d.%d", ses->term->dev->size.x1, ses->term->dev->size.y1, ses->term->dev->size.x2, ses->term->dev->size.y2);*/
+#ifndef PSP
 		if (ses->st_old) {
 			if (ses->st && !strcmp(ses->st, ses->st_old)) goto skip_status;
 			mem_free(ses->st_old);
 			ses->st_old = NULL;
 		}
 		if (!memcmp(&ses->term->dev->clip, &ses->term->dev->size, sizeof(struct rect))) ses->st_old = stracpy(ses->st);
+#endif
 	}
 #endif
 	draw_to_window(ses->win, (void (*)(struct terminal *, void *))_print_screen_status, ses);
-#ifdef G
+#if defined(G) && !defined(PSP)
 	skip_status:
 #endif
 	if ((m = stracpy("Links"))) {
@@ -2159,6 +2151,9 @@ void goto_url_f(struct session *ses, void (*state2)(struct session *), unsigned 
 	void (*fn)(struct session *, unsigned char *);
 	if (!state2) state2 = ses_go_to_2nd_state;
 	if (ses->defered_url && defer) return;
+#if defined(PSP) && defined(G)
+	if (F && !psp_nf_forwarding()) psp_nf_forward_clear();
+#endif
 	ses_destroy_defered_jump(ses);
 	if ((fn = get_external_protocol_function(url))) {
 		fn(ses, url);
@@ -2267,6 +2262,9 @@ void go_back(struct session *ses)
 	}
 	if (ses->history.next == &ses->history || ses->history.next == ses->history.prev)
 		return;
+#if defined(PSP) && defined(G)
+	if (F) psp_nf_forward_push(ses);
+#endif
 	loc = ((struct location *)ses->history.next)->next;
 	ses->wtd = ses_go_back_to_2nd_state;
 	if (ses->default_status){mem_free(ses->default_status);ses->default_status=NULL;}	/* smazeme default status, aby neopruzoval na jinych strankach */
@@ -2306,11 +2304,18 @@ void reload(struct session *ses, int no_cache)
 
 void set_doc_view(struct session *ses)
 {
+	int top = gf_val(1, G_BFU_FONT_SIZE), bottom = gf_val(1, G_BFU_FONT_SIZE);
+#if defined(PSP) && defined(G)
+	if (F) {
+		top = psp_nf_top_h();
+		bottom = psp_nf_bottom_h();
+	}
+#endif
 	ses->screen->xp = 0;
-	ses->screen->yp = gf_val(1, G_BFU_FONT_SIZE);
+	ses->screen->yp = top;
 	ses->screen->xw = ses->term->x;
-	if (ses->term->y < gf_val(2, 2 * G_BFU_FONT_SIZE)) ses->screen->yw = 0;
-	else ses->screen->yw = ses->term->y - gf_val(2, 2 * G_BFU_FONT_SIZE);
+	if (ses->term->y < top + bottom) ses->screen->yw = 0;
+	else ses->screen->yw = ses->term->y - top - bottom;
 }
 
 struct session *create_session(struct window *win)
@@ -2325,8 +2330,7 @@ struct session *create_session(struct window *win)
 	ses->id = session_id++;
 	ses->screen = create_f_data_c(ses, NULL);
 	ses->screen->xp = 0; ses->screen->xw = term->x;
-	ses->screen->yp = gf_val(1, G_BFU_FONT_SIZE);
-	ses->screen->yw = term->y - gf_val(2, 2 * G_BFU_FONT_SIZE);
+	set_doc_view(ses);
 	memcpy(&ses->ds, &dds, sizeof(struct document_setup));
 	init_list(ses->format_cache);
 	add_to_list(sessions, ses);

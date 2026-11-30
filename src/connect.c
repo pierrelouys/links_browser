@@ -814,32 +814,35 @@ void connected(struct connection *c)
 	}
 #ifdef PSP
 	if (err == 0) {
-		/* The PSP poll reports every socket as ready (POLLNVAL placeholder), so
-		 * this handler can run a few ms after connect() was issued, before the
-		 * SYN/ACK can have arrived, while SO_ERROR is still 0.  Sending on such a
-		 * socket fails (ENOTCONN).  sceNetInet* calls (getpeername, poll) are
-		 * invalid on these descriptors (EBADF), so probe with the same libc
-		 * recv() the data path uses: MSG_PEEK on a connecting socket gives
-		 * ENOTCONN, on an established idle socket EAGAIN.  Only ENOTCONN counts
-		 * as "not yet" (errno is cleared first, so a stale value cannot fool it),
-		 * and waiting is capped so this can never hang a connection. */
-		char probe_byte;
+		/* The select layer now reports real readiness (descriptors are
+		 * translated to native socket ids), so a writable socket normally is
+		 * connected.  Some stacks can still report writability with SO_ERROR 0
+		 * a moment before the handshake completes, and sending on such a
+		 * socket fails with ENOTCONN.  getpeername() is the authoritative
+		 * check: it fails with ENOTCONN until the connection is established.
+		 * Waiting is capped so this can never hang a connection. */
+		struct sockaddr_in probe_peer;
+		socklen_t probe_len = sizeof(probe_peer);
 		int probe_n, probe_errno;
 		if (!c->psp_connect_probe_start) c->psp_connect_probe_start = get_time() | 1;
 		errno = 0;
-		probe_n = (int)recv(fd, &probe_byte, 1, MSG_PEEK);
+		memset(&probe_peer, 0, sizeof(probe_peer));
+		probe_n = getpeername(fd, (struct sockaddr *)&probe_peer, &probe_len);
 		probe_errno = errno;
 		if (probe_n < 0 && probe_errno == ENOTCONN &&
-		    get_time() - c->psp_connect_probe_start < 3000) {
+		    get_time() - c->psp_connect_probe_start < 5000) {
 			static unsigned int not_ready_logged;
 			if (not_ready_logged++ < 12)
-				PSP_NET_LOG("[Links2 NET] connect not complete yet (recv probe ENOTCONN); waiting fd=%d url=%s\n",
+				PSP_NET_LOG("[Links2 NET] connect not complete yet (getpeername ENOTCONN); waiting fd=%d url=%s\n",
 					fd, c->url);
+			/* Do not spin if the stack keeps reporting writable early. */
+			sceKernelDelayThread(2000);
 			set_handlers(fd, NULL, (void(*)(void *))connected, NULL, c);
 			return;
 		}
 		PSP_NET_LOG("[Links2 NET] connect probe fd=%d n=%d errno=%d waited_ms=%d url=%s\n",
 			fd, probe_n, probe_errno, (int)(get_time() - c->psp_connect_probe_start), c->url);
+		if (probe_n < 0 && probe_errno == ENOTCONN) err = ETIMEDOUT;
 	}
 #endif
 	if (err > 0) {

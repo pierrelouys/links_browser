@@ -8,6 +8,9 @@
 #ifdef G
 
 #include "links.h"
+#if defined(PSP) && defined(G)
+#include "psp_nf_ui.h"
+#endif
 
 int *highlight_positions = NULL;
 int *highlight_lengths = NULL;
@@ -1366,6 +1369,10 @@ int g_frame_ev(struct session *ses, struct f_data_c *fd, struct event *ev)
 
 void draw_title(struct f_data_c *f)
 {
+#ifdef PSP
+	psp_nf_draw_top_bar(f->ses->term, f->ses);
+	return;
+#else
 	unsigned char *title = stracpy(!drv->set_title ? f->f_data && f->f_data->title ? f->f_data->title : (unsigned char *)"" : f->rq && f->rq->url ? f->rq->url : (unsigned char *)"");
 	int b, z, w;
 	struct graphics_device *dev = f->ses->term->dev;
@@ -1380,6 +1387,7 @@ void draw_title(struct f_data_c *f)
 	g_print_text(drv, dev, b, 0, bfu_style_bw, title, &b);
 	drv->fill_area(dev, b, 0, dev->size.x2, G_BFU_FONT_SIZE, bfu_bg_color);
 	mem_free(title);
+#endif
 }
 
 struct f_data *srch_f_data;

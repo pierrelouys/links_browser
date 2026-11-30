@@ -3359,7 +3359,8 @@ void js_downcall_vezmi_string(void *context, unsigned char *string);
 
 extern unsigned long G_BFU_FG_COLOR, G_BFU_BG_COLOR, G_SCROLL_BAR_AREA_COLOR, G_SCROLL_BAR_BAR_COLOR, G_SCROLL_BAR_FRAME_COLOR;
 extern struct style *bfu_style_wb, *bfu_style_bw, *bfu_style_wb_b, *bfu_style_bw_u, *bfu_style_bw_mono, *bfu_style_wb_mono, *bfu_style_wb_mono_u;
-extern long bfu_bg_color, bfu_fg_color;
+extern long bfu_bg_color, bfu_fg_color, bfu_sel_color;
+extern struct style *bfu_style_sel;
 
 struct memory_list {
 	int n;

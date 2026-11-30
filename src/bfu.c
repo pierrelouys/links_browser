@@ -6,6 +6,7 @@
 #include "links.h"
 #ifdef PSP
 #include "psp_utility.h"
+#include "psp_nf_ui.h"
 #endif
 
 int menu_font_size=G_BFU_DEFAULT_FONT_SIZE;
@@ -123,17 +124,30 @@ struct style *bfu_style_wb, *bfu_style_wb_b, *bfu_style_bw, *bfu_style_bw_u;
 struct style *bfu_style_bw_mono;
 struct style *bfu_style_wb_mono, *bfu_style_wb_mono_u;
 
-long bfu_fg_color, bfu_bg_color;
+long bfu_fg_color, bfu_bg_color, bfu_sel_color;
+struct style *bfu_style_sel;
 
 int G_DIALOG_FIELD_WIDTH;
 
 void init_bfu(void)
 {
 	if (!F) return;
+#ifdef PSP
+	psp_nf_theme_apply();
+#endif
 	bfu_bg_color = dip_get_color_sRGB(G_BFU_BG_COLOR);
 	bfu_fg_color = dip_get_color_sRGB(G_BFU_FG_COLOR);
 	bfu_style_wb = g_get_style(G_BFU_BG_COLOR, G_BFU_FG_COLOR, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
+#ifdef PSP
+	bfu_sel_color = dip_get_color_sRGB(0x2f78e8);
+	bfu_style_sel = g_get_style(0xffffff, 0x2f78e8, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
+	bfu_style_wb_b = g_get_style(0xffffff, 0x2f78e8, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
+	psp_nf_init();
+#else
+	bfu_sel_color = bfu_fg_color;
+	bfu_style_sel = g_get_style(G_BFU_BG_COLOR, G_BFU_FG_COLOR, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
 	bfu_style_wb_b = g_get_style(G_BFU_BG_COLOR, G_BFU_FG_COLOR, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
+#endif
 	bfu_style_bw = g_get_style(G_BFU_FG_COLOR, G_BFU_BG_COLOR, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
 	bfu_style_bw_u = g_get_style(G_BFU_FG_COLOR, G_BFU_BG_COLOR, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, FF_UNDERLINE);
 	bfu_style_bw_mono = g_get_style(G_BFU_FG_COLOR, G_BFU_BG_COLOR, G_BFU_FONT_SIZE, "monospaced", 0);
@@ -147,6 +161,10 @@ void shutdown_bfu(void)
 	if (!F) return;
 	g_free_style(bfu_style_wb);
 	g_free_style(bfu_style_wb_b);
+	g_free_style(bfu_style_sel);
+#ifdef PSP
+	psp_nf_shutdown();
+#endif
 	g_free_style(bfu_style_bw);
 	g_free_style(bfu_style_bw_u);
 	g_free_style(bfu_style_bw_mono);
@@ -377,14 +395,14 @@ void display_menu_item_gfx(struct terminal *term, struct menu *menu, int it)
 			set_window_ptr(menu->win, menu->x + menu->xw, y);
 			drv->fill_area(dev, menu->x + (G_MENU_LEFT_BORDER - 1) / 2 + 1, y, menu->x + G_MENU_LEFT_BORDER, y + G_BFU_FONT_SIZE, bfu_bg_color);
 			drv->fill_area(dev, menu->x + menu->xw - G_MENU_LEFT_BORDER, y, menu->x + menu->xw - (G_MENU_LEFT_BORDER + 1) / 2, y + G_BFU_FONT_SIZE, bfu_bg_color);
-			drv->fill_area(dev, menu->x + G_MENU_LEFT_BORDER, y, menu->x + G_MENU_LEFT_BORDER + G_MENU_LEFT_INNER_BORDER, y + G_BFU_FONT_SIZE, bfu_fg_color);
+			drv->fill_area(dev, menu->x + G_MENU_LEFT_BORDER, y, menu->x + G_MENU_LEFT_BORDER + G_MENU_LEFT_INNER_BORDER, y + G_BFU_FONT_SIZE, bfu_sel_color);
 		}
 		restrict_clip_area(dev, &r, menu->x + G_MENU_LEFT_BORDER + G_MENU_LEFT_INNER_BORDER, y, menu->x + menu->xw - G_MENU_LEFT_BORDER - G_MENU_LEFT_INNER_BORDER, y + G_BFU_FONT_SIZE);
 		if (it == menu->selected) {
 			p = menu->x + G_MENU_LEFT_BORDER + G_MENU_LEFT_INNER_BORDER;
-			g_print_text(drv, dev, p, y, bfu_style_wb, menu->hktxt1[it], &p);
-			g_print_text(drv, dev, p, y, bfu_style_wb, menu->hktxt2[it], &p);
-			g_print_text(drv, dev, p, y, bfu_style_wb, menu->hktxt3[it], &p);
+			g_print_text(drv, dev, p, y, bfu_style_sel, menu->hktxt1[it], &p);
+			g_print_text(drv, dev, p, y, bfu_style_sel, menu->hktxt2[it], &p);
+			g_print_text(drv, dev, p, y, bfu_style_sel, menu->hktxt3[it], &p);
 		} else {
 			p = menu->x + G_MENU_LEFT_BORDER + G_MENU_LEFT_INNER_BORDER;
 			g_print_text(drv, dev, p, y, bfu_style_bw, menu->hktxt1[it], &p);
@@ -397,17 +415,17 @@ void display_menu_item_gfx(struct terminal *term, struct menu *menu, int it)
 			if (it != menu->selected)
 				drv->fill_area(dev, p, y, menu->x + menu->xw - (G_MENU_LEFT_BORDER + 1) / 2, y + G_BFU_FONT_SIZE, bfu_bg_color);
 			else
-				drv->fill_area(dev, p, y, menu->x + menu->xw - G_MENU_LEFT_BORDER, y + G_BFU_FONT_SIZE, bfu_fg_color);
+				drv->fill_area(dev, p, y, menu->x + menu->xw - G_MENU_LEFT_BORDER, y + G_BFU_FONT_SIZE, bfu_sel_color);
 		} else {
-			int s = menu->x + menu->xw - G_MENU_LEFT_BORDER - G_MENU_LEFT_INNER_BORDER - g_text_width(bfu_style_wb, rtext);
+			int s = menu->x + menu->xw - G_MENU_LEFT_BORDER - G_MENU_LEFT_INNER_BORDER - g_text_width(bfu_style_sel, rtext);
 			if (s < p) s = p;
-			drv->fill_area(dev, p, y, s, y + G_BFU_FONT_SIZE, it != menu->selected ? bfu_bg_color : bfu_fg_color);
-			g_print_text(drv, dev, s, y, it != menu->selected ? bfu_style_bw : bfu_style_wb, rtext, NULL);
+			drv->fill_area(dev, p, y, s, y + G_BFU_FONT_SIZE, it != menu->selected ? bfu_bg_color : bfu_sel_color);
+			g_print_text(drv, dev, s, y, it != menu->selected ? bfu_style_bw : bfu_style_sel, rtext, NULL);
 			drv->set_clip_area(dev, &r);
 			if (it != menu->selected)
 				drv->fill_area(dev, menu->x + menu->xw - G_MENU_LEFT_BORDER - G_MENU_LEFT_INNER_BORDER, y, menu->x + menu->xw - (G_MENU_LEFT_BORDER + 1) / 2, y + G_BFU_FONT_SIZE, bfu_bg_color);
 			else
-				drv->fill_area(dev, menu->x + menu->xw - G_MENU_LEFT_BORDER - G_MENU_LEFT_INNER_BORDER, y, menu->x + menu->xw - G_MENU_LEFT_BORDER, y + G_BFU_FONT_SIZE, bfu_fg_color);
+				drv->fill_area(dev, menu->x + menu->xw - G_MENU_LEFT_BORDER - G_MENU_LEFT_INNER_BORDER, y, menu->x + menu->xw - G_MENU_LEFT_BORDER, y + G_BFU_FONT_SIZE, bfu_sel_color);
 		}
 	}
 }
@@ -647,10 +665,10 @@ void display_mainmenu(struct terminal *term, struct mainmenu *menu)
 				menu->yl1 = 0;
 				set_window_ptr(menu->win, p, G_BFU_FONT_SIZE);
 			}
-			drv->fill_area(dev, p, 0, p + G_MAINMENU_BORDER, G_BFU_FONT_SIZE, s ? bfu_fg_color : bfu_bg_color);
+			drv->fill_area(dev, p, 0, p + G_MAINMENU_BORDER, G_BFU_FONT_SIZE, s ? bfu_sel_color : bfu_bg_color);
 			p += G_MAINMENU_BORDER;
-			g_print_text(drv, dev, p, 0, s ? bfu_style_wb : bfu_style_bw, text, &p);
-			drv->fill_area(dev, p, 0, p + G_MAINMENU_BORDER, G_BFU_FONT_SIZE, s ? bfu_fg_color : bfu_bg_color);
+			g_print_text(drv, dev, p, 0, s ? bfu_style_sel : bfu_style_bw, text, &p);
+			drv->fill_area(dev, p, 0, p + G_MAINMENU_BORDER, G_BFU_FONT_SIZE, s ? bfu_sel_color : bfu_bg_color);
 			p += G_MAINMENU_BORDER;
 			if (s) {
 				menu->xl2 = p;

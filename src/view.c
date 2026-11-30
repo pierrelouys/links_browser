@@ -4,6 +4,9 @@
  */
 
 #include "links.h"
+#if defined(PSP) && defined(G)
+#include "psp_nf_ui.h"
+#endif
 
 void send_open_in_new_xterm_target(struct terminal *term, void (*open_window)(struct terminal *term, unsigned char *, unsigned char *), struct session *ses);
 
@@ -3404,6 +3407,9 @@ void send_event(struct session *ses, struct event *ev)
 	}
 	if (ev->ev == EV_KBD) {
 		if (send_to_frame(ses, ev)) return;
+#if defined(PSP) && defined(G)
+		if (F && psp_nf_handle_key(ses, ev)) goto x;
+#endif
 		if (ev->y & KBD_ALT && ev->x != KBD_TAB) {
 			struct window *m;
 			ev->y &= ~KBD_ALT;
@@ -3538,6 +3544,16 @@ void send_event(struct session *ses, struct event *ev)
 				draw_formatted(ses);
 			} else return;
 		}
+#endif
+#if defined(PSP) && defined(G)
+		if (F && ev->y < psp_nf_top_h() && (ev->b & BM_ACT) == B_DOWN) {
+			psp_nf_toolbox_open(ses);
+			goto x;
+		}
+		if (F && (ev->y < psp_nf_top_h() || ev->y >= ses->term->y - psp_nf_bottom_h())) return;
+#endif
+#if defined(PSP) && defined(G)
+		if (!F)
 #endif
 		if (ev->y < gf_val(1, G_BFU_FONT_SIZE) && (ev->b & BM_ACT) == B_DOWN) {
 #ifdef G

@@ -49,10 +49,40 @@ int w_max;
 /* The PSP socket API has its own poll implementation and millisecond timeout.
  * This avoids passing newlib's timeval layout through the PSP select shim
  * (PSP's socket timeval uses 32-bit seconds, newlib's timeval may not).
- * sceNetInetPoll accepts the socket descriptors used by Links' socket path. */
+ * IMPORTANT: Links holds newlib file descriptors (socket() returns an index
+ * into libcglue's descriptor table), but sceNetInetPoll()/sceNetInetSelect()
+ * take the native sceNetInet socket ids stored in that table.  Passing the
+ * newlib number straight through makes every socket come back POLLNVAL (or
+ * hit an unrelated socket), which looks "always ready" and makes a pending
+ * connect() appear complete immediately.  Every descriptor is therefore
+ * translated before it reaches the native API and translated back afterwards. */
 #define PSP_POLL_FD_CAPACITY 256
+#define PSP_FDMAN_FILENO_MAX 1024
+#define PSP_FDMAN_TYPE_SOCKET 3
+/* Mirrors libcglue's fdman.h (__descriptormap_type); the table itself is a
+ * public global of the PSPSDK C library glue. */
+struct psp_fdman_entry {
+    unsigned int descriptor;
+    unsigned int flags;
+    unsigned int ref_count;
+    char *filename;
+    unsigned char type;
+};
+extern struct psp_fdman_entry *__descriptormap[PSP_FDMAN_FILENO_MAX];
+
 static struct SceNetInetPollfd psp_poll_fds[PSP_POLL_FD_CAPACITY];
 static unsigned char psp_poll_interest[PSP_POLL_FD_CAPACITY];
+static int psp_poll_libc_fd[PSP_POLL_FD_CAPACITY];
+
+/* Returns the native sceNetInet socket id for a newlib descriptor, or -1. */
+static int psp_native_socket(int fd)
+{
+    const struct psp_fdman_entry *entry;
+    if (fd < 0 || fd >= PSP_FDMAN_FILENO_MAX) return -1;
+    entry = __descriptormap[fd];
+    if (!entry || entry->type != PSP_FDMAN_TYPE_SOCKET) return -1;
+    return (int)entry->descriptor;
+}
 /* Set by psp_map_poll_events(): this poll round produced a real readiness
  * event / only the POLLNVAL placeholder that this PSP poll returns for every
  * registered socket.  Used to avoid spinning the CPU at 100% (and starving the
@@ -121,15 +151,19 @@ static int psp_socket_poll(int max_fd, fd_set *readfds, fd_set *writefds,
                            fd_set *errorfds, struct timeval *timeout)
 {
     int fd, count = 0, result, ready = 0, timeout_ms = -1;
-    int probed_ok = 0;
+    int invalid_count = 0;
+    int invalid_fd[PSP_POLL_FD_CAPACITY];
+    unsigned char invalid_interest[PSP_POLL_FD_CAPACITY];
     unsigned long long timeout_total_ms;
     static unsigned int aggregate_failures;
     static unsigned int single_probe_failures;
 
-    /* Preserve the incoming interest sets before clearing the output sets. */
+    /* Preserve the incoming interest sets before clearing the output sets,
+     * translating each newlib descriptor to its native socket id. */
     for (fd = 0; fd < max_fd; ++fd) {
         unsigned char interest = 0;
         short events = 0;
+        int native;
         if (FD_ISSET(fd, readfds)) {
             interest |= 0x01;
             events |= SCE_NET_INET_POLLIN;
@@ -143,16 +177,28 @@ static int psp_socket_poll(int max_fd, fd_set *readfds, fd_set *writefds,
             events |= SCE_NET_INET_POLLPRI;
         }
         if (!interest) continue;
+        native = psp_native_socket(fd);
+        if (native < 0) {
+            /* Stale registration (descriptor closed without clearing its
+             * handlers): route it to its handler's normal cleanup path. */
+            if (invalid_count < PSP_POLL_FD_CAPACITY) {
+                invalid_fd[invalid_count] = fd;
+                invalid_interest[invalid_count] = interest;
+                ++invalid_count;
+            }
+            continue;
+        }
         if (count >= PSP_POLL_FD_CAPACITY) {
             psp_diag_log("SELECT_POLL", "registered descriptor count exceeds PSP poll capacity=%d max_fd=%d",
                          PSP_POLL_FD_CAPACITY, max_fd);
             errno = EMFILE;
             return -1;
         }
-        psp_poll_fds[count].fd = fd;
+        psp_poll_fds[count].fd = native;
         psp_poll_fds[count].events = events;
         psp_poll_fds[count].revents = 0;
         psp_poll_interest[count] = interest;
+        psp_poll_libc_fd[count] = fd;
         ++count;
     }
 
@@ -162,22 +208,41 @@ static int psp_socket_poll(int max_fd, fd_set *readfds, fd_set *writefds,
         timeout_ms = timeout_total_ms > 0x7fffffffULL ? 0x7fffffff :
             (int)timeout_total_ms;
     }
+    /* Stale descriptors need their cleanup callback now, not after a wait. */
+    if (invalid_count) timeout_ms = 0;
 
     FD_ZERO(readfds);
     FD_ZERO(writefds);
     FD_ZERO(errorfds);
+
+    for (fd = 0; fd < invalid_count; ++fd) {
+        static unsigned int stale_count;
+        ++stale_count;
+        if (stale_count <= 8 || !(stale_count & (stale_count - 1)))
+            psp_diag_log("SELECT_POLL", "stale descriptor fd=%d interest=0x%02x has no native socket; dispatching cleanup count=%u",
+                         invalid_fd[fd], invalid_interest[fd], stale_count);
+        ready += psp_map_poll_events(invalid_fd[fd], invalid_interest[fd],
+            SCE_NET_INET_POLLNVAL, readfds, writefds, errorfds);
+    }
+
+    if (!count) {
+        /* Nothing real to wait on (only timers): sleep out the timeout so the
+         * loop neither spins nor overshoots. */
+        if (!ready && timeout_ms > 0)
+            sceKernelDelayThread((unsigned int)(timeout_ms > 20 ? 20 : timeout_ms) * 1000U);
+        return ready;
+    }
 
     psp_poll_saw_nval = 0;
     psp_poll_saw_real = 0;
     result = sceNetInetPoll(psp_poll_fds, (size_t)count, timeout_ms);
     if (result >= 0) {
         for (fd = 0; fd < count; ++fd)
-            ready += psp_map_poll_events(psp_poll_fds[fd].fd,
+            ready += psp_map_poll_events(psp_poll_libc_fd[fd],
                 psp_poll_interest[fd], psp_poll_fds[fd].revents,
                 readfds, writefds, errorfds);
-        /* Only placeholder readiness: every idle TLS/HTTP socket is
-         * "ready" and its handler immediately re-arms.  Yield briefly so the
-         * input and GU threads keep running instead of being starved. */
+        /* A native descriptor the stack rejects comes back POLLNVAL; keep the
+         * brief yield so such a socket cannot starve the input/GU threads. */
         if (ready && psp_poll_saw_nval && !psp_poll_saw_real)
             sceKernelDelayThread(2000);
         return ready;
@@ -186,32 +251,23 @@ static int psp_socket_poll(int max_fd, fd_set *readfds, fd_set *writefds,
     {
         int net_errno = sceNetInetGetErrno();
         int saved_errno = net_errno ? net_errno : (errno ? errno : EIO);
+        int probed_ok = 0;
         ++aggregate_failures;
         if (aggregate_failures <= 8 ||
             !(aggregate_failures & (aggregate_failures - 1))) {
             psp_diag_log("SELECT_POLL", "aggregate poll failed raw=%d net_errno=%d libc_errno=%d nfds=%d max_fd=%d timeout_ms=%d count=%u; probing descriptors individually",
                 result, net_errno, errno, count, max_fd, timeout_ms, aggregate_failures);
-            for (fd = 0; fd < count; ++fd) {
-                int member = psp_poll_fds[fd].fd;
-                psp_diag_log("SELECT_POLL", "member fd=%d interest=0x%02x read=%s write=%s error=%s data=%p",
-                    member, psp_poll_interest[fd],
-                    threads[member].read_name ? threads[member].read_name : "-",
-                    threads[member].write_name ? threads[member].write_name : "-",
-                    threads[member].error_name ? threads[member].error_name : "-",
-                    threads[member].data);
-            }
         }
 
-        /* A single bad socket must not poison every connection. Probe each
-         * registered fd with a one-entry poll. Valid/ready sockets continue;
-         * EBADF is sent through that fd's existing handler to trigger its
-         * ordinary connection cleanup path. */
+        /* A single bad socket must not poison every connection.  Probe each
+         * registered socket with a one-entry zero-timeout poll; EBADF is sent
+         * through that fd's own handler to trigger ordinary cleanup. */
         for (fd = 0; fd < count; ++fd) {
             struct SceNetInetPollfd probe;
             int probe_result;
             int probe_errno;
-            int member = psp_poll_fds[fd].fd;
-            probe.fd = member;
+            int member = psp_poll_libc_fd[fd];
+            probe.fd = psp_poll_fds[fd].fd;
             probe.events = psp_poll_fds[fd].events;
             probe.revents = 0;
             probe_result = sceNetInetPoll(&probe, 1, 0);
@@ -226,8 +282,8 @@ static int psp_socket_poll(int max_fd, fd_set *readfds, fd_set *writefds,
             ++single_probe_failures;
             if (single_probe_failures <= 8 ||
                 !(single_probe_failures & (single_probe_failures - 1)))
-                psp_diag_log("SELECT_POLL", "single-fd probe failed fd=%d errno=%d interest=0x%02x read=%s write=%s error=%s count=%u",
-                    member, probe_errno, psp_poll_interest[fd],
+                psp_diag_log("SELECT_POLL", "single-fd probe failed fd=%d native=%d errno=%d interest=0x%02x read=%s write=%s error=%s count=%u",
+                    member, psp_poll_fds[fd].fd, probe_errno, psp_poll_interest[fd],
                     threads[member].read_name ? threads[member].read_name : "-",
                     threads[member].write_name ? threads[member].write_name : "-",
                     threads[member].error_name ? threads[member].error_name : "-",
@@ -241,23 +297,15 @@ static int psp_socket_poll(int max_fd, fd_set *readfds, fd_set *writefds,
                 ready, probed_ok, saved_errno);
             return ready;
         }
-        /* Individual probes use timeout=0, so a successful probe with no
-         * readiness is NOT a timeout for the caller. Continue to the native
-         * blocking select fallback below; returning here would make the main
-         * loop spin continuously while aggregate poll is failing. */
-        if (probed_ok && aggregate_failures <= 8)
-            psp_diag_log("SELECT_POLL", "individual probes found no ready fd; using native blocking select fallback valid_probes=%d",
-                         probed_ok);
 
-        /* Last-resort socket wait: bypass newlib's select() wrapper and pass
-         * the PSP SDK's native 32-bit timeval layout explicitly. This is the
-         * documented sceNetInetSelect ABI and is useful if poll itself is
-         * temporarily unavailable on a particular firmware/emulator. */
+        /* Last-resort wait through sceNetInetSelect, using native socket ids
+         * in the fd sets and the SDK's native timeval layout. */
         {
             struct SceNetInetTimeval native_timeout;
             struct SceNetInetTimeval *native_timeout_ptr = NULL;
+            fd_set sel_read, sel_write, sel_error;
+            int native_max = 0;
             int native_result;
-            int fd_ready = 0;
             if (timeout) {
                 unsigned long long total_us =
                     (unsigned long long)timeout->tv_sec * 1000000ULL +
@@ -266,101 +314,41 @@ static int psp_socket_poll(int max_fd, fd_set *readfds, fd_set *writefds,
                 native_timeout.tv_usec = (unsigned int)(total_us % 1000000ULL);
                 native_timeout_ptr = &native_timeout;
             }
-            FD_ZERO(readfds);
-            FD_ZERO(writefds);
-            FD_ZERO(errorfds);
+            FD_ZERO(&sel_read);
+            FD_ZERO(&sel_write);
+            FD_ZERO(&sel_error);
             for (fd = 0; fd < count; ++fd) {
-                int member = psp_poll_fds[fd].fd;
+                int native = psp_poll_fds[fd].fd;
                 unsigned char interest = psp_poll_interest[fd];
-                if (interest & 0x01) FD_SET(member, readfds);
-                if (interest & 0x02) FD_SET(member, writefds);
-                if (interest & 0x04) FD_SET(member, errorfds);
+                if (native < 0 || native >= 256) continue;
+                if (interest & 0x01) FD_SET(native, &sel_read);
+                if (interest & 0x02) FD_SET(native, &sel_write);
+                if (interest & 0x04) FD_SET(native, &sel_error);
+                if (native + 1 > native_max) native_max = native + 1;
             }
-            native_result = sceNetInetSelect(max_fd, readfds, writefds,
-                errorfds, native_timeout_ptr);
+            native_result = sceNetInetSelect(native_max, &sel_read, &sel_write,
+                &sel_error, native_timeout_ptr);
             if (native_result >= 0) {
-                if (native_result == 0) {
-                    FD_ZERO(readfds);
-                    FD_ZERO(writefds);
-                    FD_ZERO(errorfds);
-                    return 0;
+                int mapped = 0;
+                FD_ZERO(readfds);
+                FD_ZERO(writefds);
+                FD_ZERO(errorfds);
+                for (fd = 0; fd < count; ++fd) {
+                    int native = psp_poll_fds[fd].fd;
+                    int member = psp_poll_libc_fd[fd];
+                    int hit = 0;
+                    if (native < 0 || native >= 256) continue;
+                    if (FD_ISSET(native, &sel_read)) { FD_SET(member, readfds); hit = 1; }
+                    if (FD_ISSET(native, &sel_write)) { FD_SET(member, writefds); hit = 1; }
+                    if (FD_ISSET(native, &sel_error)) { FD_SET(member, errorfds); hit = 1; }
+                    if (hit) ++mapped;
                 }
-                for (fd = 0; fd < max_fd; ++fd)
-                    if (FD_ISSET(fd, readfds) || FD_ISSET(fd, writefds) ||
-                        FD_ISSET(fd, errorfds)) ++fd_ready;
-                if (fd_ready != native_result)
-                    psp_diag_log("SELECT_POLL", "native select ready count reported=%d mapped_fds=%d; using fd-set count",
-                        native_result, fd_ready);
-                return fd_ready;
+                return mapped;
             }
             {
                 int native_errno = sceNetInetGetErrno();
-                int native_probe_ready = 0;
-                unsigned int native_probe_failures = 0;
-                psp_diag_log("SELECT_POLL", "native sceNetInetSelect fallback failed raw=%d net_errno=%d libc_errno=%d aggregate_errno=%d; probing descriptors individually",
+                psp_diag_log("SELECT_POLL", "native sceNetInetSelect fallback failed raw=%d net_errno=%d libc_errno=%d aggregate_errno=%d",
                     native_result, native_errno, errno, saved_errno);
-
-                /* The native select fallback can itself report EBADF when a
-                 * single stale descriptor poisons the combined fd sets. Probe
-                 * each socket with a zero timeout so that one stale fd can be
-                 * sent to its own cleanup callback without discarding ready
-                 * events from unrelated connections. */
-                for (fd = 0; fd < count; ++fd) {
-                    fd_set probe_read, probe_write, probe_error;
-                    struct SceNetInetTimeval probe_timeout;
-                    int member = psp_poll_fds[fd].fd;
-                    unsigned char interest = psp_poll_interest[fd];
-                    int probe_result, probe_errno;
-                    int mapped = 0;
-                    FD_ZERO(&probe_read);
-                    FD_ZERO(&probe_write);
-                    FD_ZERO(&probe_error);
-                    if (interest & 0x01) FD_SET(member, &probe_read);
-                    if (interest & 0x02) FD_SET(member, &probe_write);
-                    if (interest & 0x04) FD_SET(member, &probe_error);
-                    probe_timeout.tv_sec = 0;
-                    probe_timeout.tv_usec = 0;
-                    probe_result = sceNetInetSelect(member + 1,
-                        &probe_read, &probe_write, &probe_error,
-                        &probe_timeout);
-                    if (probe_result >= 0) {
-                        if (FD_ISSET(member, &probe_read)) {
-                            FD_SET(member, readfds);
-                            mapped = 1;
-                        }
-                        if (FD_ISSET(member, &probe_write)) {
-                            FD_SET(member, writefds);
-                            mapped = 1;
-                        }
-                        if (FD_ISSET(member, &probe_error)) {
-                            FD_SET(member, errorfds);
-                            mapped = 1;
-                        }
-                        if (mapped) ++native_probe_ready;
-                    } else {
-                        probe_errno = sceNetInetGetErrno();
-                        if (!probe_errno) probe_errno = errno;
-                        ++native_probe_failures;
-                        if (probe_errno == EBADF) {
-                            ready += psp_map_poll_events(member, interest,
-                                SCE_NET_INET_POLLNVAL, readfds, writefds,
-                                errorfds);
-                        }
-                        if (native_probe_failures <= 8 ||
-                            !(native_probe_failures & (native_probe_failures - 1)))
-                            psp_diag_log("SELECT_POLL", "native single-fd select probe failed fd=%d errno=%d interest=0x%02x read=%s write=%s error=%s count=%u",
-                                member, probe_errno, interest,
-                                threads[member].read_name ? threads[member].read_name : "-",
-                                threads[member].write_name ? threads[member].write_name : "-",
-                                threads[member].error_name ? threads[member].error_name : "-",
-                                native_probe_failures);
-                    }
-                }
-                if (native_probe_ready || ready) {
-                    psp_diag_log("SELECT_POLL", "native individual recovery dispatched=%d ready_valid=%d invalid=%d",
-                        native_probe_ready + ready, native_probe_ready, ready);
-                    return native_probe_ready + ready;
-                }
                 errno = native_errno ? native_errno : saved_errno;
             }
         }

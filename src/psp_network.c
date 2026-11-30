@@ -7,6 +7,8 @@
 #include <arpa/inet.h>
 #include <pspkernel.h>
 #include <pspdebug.h>
+#include <pspnet.h>
+#include <pspnet_inet.h>
 #include <pspnet_apctl.h>
 #include <pspnet_resolver.h>
 #include <psputility_netmodules.h>
@@ -23,6 +25,31 @@ static unsigned char resolver_buffer[1024];
 static int apctl_connect_requested;
 static int apctl_handler_id = -1;
 #define PSP_NET_DNS_HOST_CAP 128
+#define PSP_NET_DNS_ABORT_US 10000000UL
+
+/* Network stack sizing taken from the PSPSDK netdialog sample.  The stock
+ * pspSdkInetInit() starts the APCTL thread with a 0x1600-byte stack at
+ * priority 0x42, which is too small for the firmware connection manager's
+ * callbacks and for any user handler that formats text or performs file I/O. */
+#define PSP_NET_POOL_SIZE          (128 * 1024)
+#define PSP_NET_CALLOUT_PRIORITY   42
+#define PSP_NET_CALLOUT_STACK      (4 * 1024)
+#define PSP_NET_INTR_PRIORITY      42
+#define PSP_NET_INTR_STACK         (4 * 1024)
+#define PSP_NET_APCTL_STACK        0x8000
+#define PSP_NET_APCTL_PRIORITY     48
+
+#define PSP_APCTL_EVENT_RING       16
+struct psp_apctl_event_record {
+    int old_state;
+    int new_state;
+    int event;
+    int error;
+};
+static volatile struct psp_apctl_event_record apctl_event_ring[PSP_APCTL_EVENT_RING];
+static volatile unsigned int apctl_event_head;
+static volatile unsigned int apctl_event_tail;
+static volatile unsigned int apctl_event_dropped;
 #define PSP_NET_DIAG_SOCKET_SLOTS 32
 
 static volatile int netdiag_watchdog_running;
@@ -304,16 +331,68 @@ static const char *psp_net_apctl_error_name(int error)
     }
 }
 
+/* Runs on the firmware's APCTL thread: only record the event here.  Text
+ * formatting and file I/O are done later from an ordinary thread. */
 static void psp_network_apctl_event(int old_state, int new_state,
     int event, int error, void *argument)
 {
+    unsigned int head = apctl_event_head;
+    unsigned int next = (head + 1) % PSP_APCTL_EVENT_RING;
     (void)argument;
-    psp_diag_log("APCTL_EVENT",
-        "old_state=%d(%s) new_state=%d(%s) event=%d(%s) error=%08X(%s)",
-        old_state, psp_net_apctl_state_name(old_state),
-        new_state, psp_net_apctl_state_name(new_state),
-        event, psp_net_apctl_event_name(event),
-        (unsigned int)error, psp_net_apctl_error_name(error));
+    if (next == apctl_event_tail) {
+        apctl_event_dropped++;
+        return;
+    }
+    apctl_event_ring[head].old_state = old_state;
+    apctl_event_ring[head].new_state = new_state;
+    apctl_event_ring[head].event = event;
+    apctl_event_ring[head].error = error;
+    apctl_event_head = next;
+}
+
+static void psp_network_apctl_drain(void)
+{
+    while (apctl_event_tail != apctl_event_head) {
+        unsigned int tail = apctl_event_tail;
+        struct psp_apctl_event_record record;
+        record.old_state = apctl_event_ring[tail].old_state;
+        record.new_state = apctl_event_ring[tail].new_state;
+        record.event = apctl_event_ring[tail].event;
+        record.error = apctl_event_ring[tail].error;
+        apctl_event_tail = (tail + 1) % PSP_APCTL_EVENT_RING;
+        psp_diag_log("APCTL_EVENT",
+            "old_state=%d(%s) new_state=%d(%s) event=%d(%s) error=%08X(%s)",
+            record.old_state, psp_net_apctl_state_name(record.old_state),
+            record.new_state, psp_net_apctl_state_name(record.new_state),
+            record.event, psp_net_apctl_event_name(record.event),
+            (unsigned int)record.error, psp_net_apctl_error_name(record.error));
+    }
+    if (apctl_event_dropped) {
+        psp_diag_log("APCTL_EVENT", "dropped=%u", apctl_event_dropped);
+        apctl_event_dropped = 0;
+    }
+}
+
+/* Same sequence as pspSdkInetInit(), but with the stack sizes and thread
+ * priorities used by the SDK's working netdialog sample. */
+static int psp_network_stack_init(void)
+{
+    int result;
+
+    result = sceNetInit(PSP_NET_POOL_SIZE,
+        PSP_NET_CALLOUT_PRIORITY, PSP_NET_CALLOUT_STACK,
+        PSP_NET_INTR_PRIORITY, PSP_NET_INTR_STACK);
+    if (result < 0) return result;
+    result = sceNetInetInit();
+    if (result < 0) { sceNetTerm(); return result; }
+    result = sceNetResolverInit();
+    if (result < 0) { sceNetInetTerm(); sceNetTerm(); return result; }
+    result = sceNetApctlInit(PSP_NET_APCTL_STACK, PSP_NET_APCTL_PRIORITY);
+    if (result < 0) {
+        sceNetResolverTerm(); sceNetInetTerm(); sceNetTerm();
+        return result;
+    }
+    return 0;
 }
 
 /* Returns 0 when online, 1 when the browser may continue offline. */
@@ -336,13 +415,14 @@ int psp_network_init(void)
     net_modules_loaded = 1;
     PSP_NET_INIT_LOG("common and INET modules loaded");
 
-    result = pspSdkInetInit();
+    result = psp_network_stack_init();
     if (result < 0) {
         PSP_NET_INIT_LOG("Network stack initialization failed (%08X)", (unsigned int)result);
         return 1;
     }
     inet_initialized = 1;
-    PSP_NET_INIT_LOG("pspSdkInetInit result=%08X", (unsigned int)result);
+    PSP_NET_INIT_LOG("network stack init result=%08X apctl_stack=0x%X apctl_priority=%d",
+        (unsigned int)result, PSP_NET_APCTL_STACK, PSP_NET_APCTL_PRIORITY);
 
     {
         int i;
@@ -362,6 +442,7 @@ int psp_network_init(void)
      * infrastructure profile.  The GU worker services its official modal UI. */
     result = psp_utility_netconf_show();
     PSP_NET_INIT_LOG("official network manager result=%08X", (unsigned int)result);
+    psp_network_apctl_drain();
 
     result = sceNetApctlGetState(&state);
     if (result < 0) {
@@ -468,6 +549,7 @@ void psp_network_diag_dns_end(const char *hostname, int result, unsigned long el
 static int psp_network_diag_watchdog(SceSize args, void *argp)
 {
     unsigned long last_snapshot_us = 0;
+    unsigned int stopped_sequence = 0;
     (void)args;
     (void)argp;
     psp_diag_log("NETDIAG", "independent network watchdog started interval_ms=1000 dns_warning_ms=2000 dns_repeat_ms=3000 apctl_snapshot_ms=15000");
@@ -476,9 +558,21 @@ static int psp_network_diag_watchdog(SceSize args, void *argp)
         sceKernelDelayThread(1000000);
         if (!netdiag_watchdog_running) break;
         if (!inet_initialized) continue;
+        psp_network_apctl_drain();
         now = psp_diag_time_us();
         if (netdiag_dns_inflight) {
             unsigned long age_us = now - netdiag_dns_started_us;
+            /* StartNtoA runs on the browser thread and should give up after
+             * timeout*retry (about 6 s).  If the resolver never returns, abort
+             * it from here so the UI is not blocked indefinitely. */
+            if (age_us >= PSP_NET_DNS_ABORT_US &&
+                netdiag_dns_sequence != stopped_sequence && resolver_id >= 0) {
+                int stop_result = sceNetResolverStop(resolver_id);
+                stopped_sequence = netdiag_dns_sequence;
+                psp_diag_log("NETDIAG", "DNS_CALL_ABORT sequence=%u host=%s age_us=%lu resolver_id=%d stop_result=%08X",
+                    stopped_sequence, netdiag_dns_hostname, age_us, resolver_id,
+                    (unsigned int)stop_result);
+            }
             if (age_us >= 2000000UL &&
                 (!netdiag_dns_last_notice_us || now - netdiag_dns_last_notice_us >= 3000000UL)) {
                 char hostname[PSP_NET_DNS_HOST_CAP];
@@ -608,8 +702,11 @@ void psp_network_shutdown(void)
         apctl_connect_requested = 0;
     }
     if (inet_initialized) {
-        PSP_NET_INIT_LOG("calling pspSdkInetTerm\n");
-        pspSdkInetTerm();
+        PSP_NET_INIT_LOG("calling network stack term\n");
+        sceNetApctlTerm();
+        sceNetResolverTerm();
+        sceNetInetTerm();
+        sceNetTerm();
         inet_initialized = 0;
     }
     if (net_modules_loaded) {

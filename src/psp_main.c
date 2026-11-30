@@ -7,6 +7,7 @@
 #include "psp_diag.h"
 #include "psp_memory.h"
 #include "psp_oom.h"
+extern void psp_nf_timer_init(void);
 #ifdef HAVE_SSL
 #include "psp_tls.h"
 #endif
@@ -128,6 +129,7 @@ int main(int argc, char *argv[])
         sceKernelTotalFreeMemSize(), sceKernelMaxFreeMemSize());
     psp_memory_init();
     psp_memory_status_poll_init();
+    psp_nf_timer_init();
     psp_oom_init();
     pspDebugScreenPrintf("Starting browser...\n");
     /* Keep startup status visible, then protect the GU-rendered page from

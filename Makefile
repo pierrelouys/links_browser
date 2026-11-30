@@ -39,7 +39,7 @@ LINKS_OBJS = \
  src/regexp.o src/sched.o src/select.o src/session.o src/smb.o src/svgalib.o src/terminal.o src/tiff.o \
  src/types.o src/url.o src/view.o src/view_gr.o src/win32.o src/x.o src/xbm.o
 
-PSP_OBJS = src/psp_main.o src/psp.o src/psp_network.o src/psp_utility.o src/psp_diag.o src/psp_tls.o src/psp_memory.o src/psp_oom.o src/psp/pspgu.o \
+PSP_OBJS = src/psp_main.o src/psp.o src/psp_network.o src/psp_utility.o src/psp_diag.o src/psp_tls.o src/psp_memory.o src/psp_oom.o src/psp_nf_ui.o src/psp/pspgu.o \
  src/psp/screen/Screen.o src/psp/vram/valloc.o src/psp/danzeff/danzeff.o
 
 OBJS = $(LINKS_OBJS) $(PSP_OBJS)
@@ -47,7 +47,8 @@ OBJS = $(LINKS_OBJS) $(PSP_OBJS)
 # Keep the allocator probes as real malloc/realloc/free calls, matching the
 # supplied PSP RAM diagnostic's build settings.
 src/psp_memory.o src/psp_oom.o: CFLAGS += -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc -fno-builtin-free
-src/psp_memory.o src/psp_main.o src/session.o: src/psp_memory.h
+src/psp_memory.o src/psp_main.o src/session.o src/psp_nf_ui.o: src/psp_memory.h
+src/psp_nf_ui.o src/session.o src/view.o src/view_gr.o src/bfu.o: src/psp_nf_ui.h
 src/psp_diag.o src/psp_utility.o src/psp_network.o src/psp_main.o src/main.o src/psp_memory.o src/psp_oom.o src/select.o src/sched.o src/psp/pspgu.o: src/psp_diag.h
 src/psp_oom.o src/psp_main.o src/select.o src/session.o: src/psp_oom.h
 src/psp_network.o src/psp_utility.o src/psp/pspgu.o src/bfu.o src/jsint.o: src/psp_utility.h
