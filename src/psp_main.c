@@ -7,6 +7,7 @@
 #include "psp_diag.h"
 #include "psp_memory.h"
 #include "psp_oom.h"
+#include "psp_perf.h"
 extern void psp_nf_timer_init(void);
 #ifdef HAVE_SSL
 #include "psp_tls.h"
@@ -104,6 +105,7 @@ int main(int argc, char *argv[])
 
     pspDebugScreenInit();
     psp_diag_init();
+    psp_perf_init();
     /* Register HOME before Wi-Fi/TLS initialization so the system exit menu
      * remains available even if startup or a later network operation stalls. */
     psp_diag_log("EXIT", "setting up PSP HOME exit callback");

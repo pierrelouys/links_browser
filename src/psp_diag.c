@@ -15,6 +15,7 @@
 #include <pspiofilemgr.h>
 
 #include "psp_diag.h"
+#include "psp_perf.h"
 
 
 #define DIAG_LOG_BASENAME "links2.log"
@@ -63,6 +64,7 @@ unsigned long psp_diag_time_us(void)
 
 void psp_diag_context_begin(const char *kind, const char *name, const char *detail)
 {
+    PSP_PERF_CONTEXT_BEGIN(kind);
     if (diag_context_overflow_depth || diag_context_depth >= DIAG_CONTEXT_DEPTH) {
         diag_context_overflow_depth++;
         return;
@@ -85,6 +87,7 @@ void psp_diag_context_end(void)
     unsigned long ended_us;
     unsigned long elapsed_us;
 
+    PSP_PERF_CONTEXT_END();
     if (diag_context_overflow_depth) {
         diag_context_overflow_depth--;
         return;
@@ -364,7 +367,9 @@ void psp_diag_log(const char *tag, const char *format, ...)
         tick, tag ? tag : "DIAG", message);
     if (line_length <= 0) return;
     if (line_length >= (int)sizeof(line)) line_length = sizeof(line) - 1;
+    PSP_PERF_DIAG_BEGIN();
     diag_write_line_ex(line, line_length, diag_tag_forces_flush(tag));
+    PSP_PERF_DIAG_END();
 }
 
 void psp_diag_close(void)

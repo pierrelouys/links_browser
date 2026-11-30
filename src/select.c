@@ -7,6 +7,7 @@
 #include "links.h"
 #ifdef PSP
 #include "psp_diag.h"
+#include "psp_perf.h"
 #include <pspnet_inet.h>
 #include <pspkernel.h>
 /* Keep the implementation functions as the unwrapped API targets. */
@@ -866,6 +867,7 @@ void select_loop(void (*init)(void))
 			continue;
 		}
 		psp_oom_set_loop_env(&oom_env);
+		PSP_PERF_M_RESYNC();
 #endif
 		check_signals();
 		check_timers();
@@ -916,7 +918,9 @@ void select_loop(void (*init)(void))
 #ifdef PSP
 		{
 			unsigned long poll_started_us = psp_diag_time_us();
+			PSP_PERF_M_ENTER(PERF_M_POLL);
 			n = psp_socket_poll(w_max, &x_read, &x_write, &x_error, tm);
+			PSP_PERF_M_LEAVE();
 			if ((unsigned long)(psp_diag_time_us() - poll_started_us) >= 20000UL)
 				psp_diag_log("SELECT_WAIT", "sceNetInetPoll duration_us=%lu result=%d max_fd=%d timeout_ms=%ld",
 					(unsigned long)(psp_diag_time_us() - poll_started_us), n,

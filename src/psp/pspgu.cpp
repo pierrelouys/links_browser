@@ -19,6 +19,7 @@
 #include <pspdisplay.h>
 #include "psp.h"
 #include "psp_diag.h"
+#include "psp_perf.h"
 #include "psp_utility.h"
 #include <stdarg.h>
 
@@ -126,7 +127,9 @@ static void gfx_lock(void)
 	SceUID me = sceKernelGetThreadId();
 	if (s_gfxSema < 0) return;
 	if (s_gfxOwner == me) { s_gfxDepth++; return; }
+	PSP_PERF_LOCK_WAIT_BEGIN((int)me);
 	sceKernelWaitSema(s_gfxSema, 1, NULL);
+	PSP_PERF_LOCK_WAIT_END((int)me);
 	s_gfxOwner = me;
 	s_gfxDepth = 1;
 }
@@ -165,11 +168,12 @@ void psp_init();
 
 #define END_MOUSE if (mouse_hidden) show_mouse();
 
-#define START_GR gfx_lock(); in_gr_operation=1;
+#define START_GR PSP_PERF_M_ENTER(PERF_M_DRAW); gfx_lock(); in_gr_operation=1;
 #define END_GR	\
 		END_MOUSE\
 		in_gr_operation=0;\
-		gfx_unlock();
+		gfx_unlock();\
+		PSP_PERF_M_LEAVE();
 
 
 #define NUMBER_OF_DEVICES	1
@@ -318,6 +322,10 @@ static void pspgu_mouse_move(int dx, int dy, int fl)
 	struct event ev;
 	int before_x = mouse_x, before_y = mouse_y;
 	int unclamped_x = mouse_x + dx, unclamped_y = mouse_y + dy;
+	/* Idle stick samples (100/s) used to redraw the cursor and mark the screen
+	 * dirty, so the render thread rebuilt full frames forever while idle. */
+	if (dx == 0 && dy == 0 && (fl & BM_ACT) == B_MOVE)
+		return;
 	int has_device = current_virtual_device != NULL;
 	int has_handler = has_device && current_virtual_device->mouse_handler != NULL;
 	static unsigned long last_cursor_trace_us = 0;
@@ -714,9 +722,11 @@ static void redraw_mouse_locked(void){
 
 static void redraw_mouse(void)
 {
+	PSP_PERF_M_ENTER(PERF_M_DRAW);
 	gfx_lock();
 	redraw_mouse_locked();
 	gfx_unlock();
+	PSP_PERF_M_LEAVE();
 }
 
 void pspSetMouse(int x, int y)
@@ -774,6 +784,7 @@ void pspInputThread(void *)
 	unsigned short	fl	= 0;
 	int pad_read_result = -1, latch_read_result = -1;
 
+	PSP_PERF_M_ENTER(PERF_M_INPUT);
 	sample_count++;
 	if (!input_trace_started) {
 		psp_diag_log("INPUT_START", "function=pspInputThread timer_rearm_ms=10 yield_us=1000 analog_center=128 speed_factor=%d thread=%d",
@@ -802,7 +813,7 @@ void pspInputThread(void *)
 			cls_redraw_all_terminals();
 		}
 
-		pad_read_result = sceCtrlReadBufferPositive(&pad, 1);
+		pad_read_result = sceCtrlPeekBufferPositive(&pad, 1);
 		latch_read_result = sceCtrlReadLatch(&latch);
 		analog_active = (pad.Lx != 128 || pad.Ly != 128);
 		if (latch.uiMake || latch.uiBreak) {
@@ -1234,10 +1245,13 @@ void pspInputThread(void *)
 				cursor_before_x, cursor_before_y, mouse_x, mouse_y, callback_context);
 		}
 	}
+	PSP_PERF_M_ENTER(PERF_M_SLEEP);
 	sceKernelDelayThread(1000); /* yield for 1 ms */
+	PSP_PERF_M_LEAVE();
 
 	// Restart Input Timer
 	install_timer(10, pspInputThread, NULL);
+	PSP_PERF_M_LEAVE();
 }
 
 typedef struct {
@@ -1269,11 +1283,30 @@ int psp_resolution_get(int *x, int *y)
 	return 0;
 }
 	
+#if LINKS_PERF
+static unsigned long s_perfFrameGeUs;	/* GE wait of the frame being built (render thread only) */
+#endif
+
+/* gScreen->EndList() (sceGuFinish + sceGuSync): the GE's execution of the list as seen by the CPU. */
+static void render_end_list(void)
+{
+#if LINKS_PERF
+	unsigned long t0 = psp_diag_time_us();
+	PSP_PERF_R_ENTER(PERF_R_GE);
+	gScreen->EndList();
+	PSP_PERF_R_LEAVE();
+	s_perfFrameGeUs += psp_diag_time_us() - t0;
+#else
+	gScreen->EndList();
+#endif
+}
+
 int render_thread(SceSize args, void *argp)
 {
 	static unsigned long previous_frame_end_us = 0;
 	static unsigned int rendered_frames = 0;
 	psp_diag_log("GU_THREAD", "render start uid=%d", (int)sceKernelGetThreadId());
+	PSP_PERF_REGISTER_RENDER();
 	(void)args;
 	(void)argp;
 	unsigned int tex_color = 0xFFFFFFFF;
@@ -1307,13 +1340,21 @@ int render_thread(SceSize args, void *argp)
 			unsigned long frame_started_us = psp_diag_time_us();
 			unsigned long frame_gap_us = previous_frame_end_us ? frame_started_us - previous_frame_end_us : 0;
 			int frame_mouse_x = mouse_x, frame_mouse_y = mouse_y;
+#if LINKS_PERF
+			unsigned long frame_lock_us = 0, frame_hold_us = 0;
+			s_perfFrameGeUs = 0;
+#endif
 			rendered_frames++;
+			PSP_PERF_R_ENTER(PERF_R_BUILD);
 			/* Clear the flag BEFORE sampling the buffer: a change made while this
 			 * frame is built sets it again and gets its own frame.  Clearing it
 			 * after the swap (old code) lost such updates and left stale areas
 			 * on screen until something else made the buffer dirty. */
 			s_bbDirty = falsE;
 			gfx_lock();
+#if LINKS_PERF
+			frame_lock_us = psp_diag_time_us();
+#endif
 			if (frame_gap_us >= 50000UL)
 				psp_diag_log("GU_FRAME_GAP", "thread=%d frame=%u gap_us=%lu dirty=%d mouse=(%d,%d) virt=%dx%d",
 					(int)sceKernelGetThreadId(), rendered_frames, frame_gap_us, (int)s_bbDirty,
@@ -1322,8 +1363,12 @@ int render_thread(SceSize args, void *argp)
 			 * sampled it again here and assigned viewport values that were
 			 * never used by the renderer.  Avoid the redundant read. */
 			{
-				VERT* v = (VERT*)sceGuGetMemory(sizeof(VERT) * 2 * 1);
+				VERT* v;
 				gScreen->StartList();
+				/* One list for all four quads.  Vertex memory is taken after StartList():
+				 * StartList rewinds the list pointer, so memory taken before it sits in
+				 * the stale tail of the previous list and can be overwritten. */
+				v = (VERT*)sceGuGetMemory(sizeof(VERT) * 2 * 1);
 				sceGuEnable( GU_TEXTURE_2D );
 				sceGuTexMode(gu_data.virt_pixel_mode, 0,0,0);
 
@@ -1349,11 +1394,8 @@ int render_thread(SceSize args, void *argp)
 				sceGumDrawArray(GU_SPRITES, 
 					GU_TEXTURE_32BITF | PSPVIRT_GU_TEXTURE_FORMAT | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
 					1 * 2, 0, v);
-				gScreen->EndList();
-
 				//q2
 				v = (VERT *)sceGuGetMemory(sizeof(VERT) * 2 * 1);
-				gScreen->StartList();
 				sceGuTexImage(0,  //mipmaplevel
 					512, 512,  //width, height
 					gu_data.virt_sl_pixelpitch, //buffer width
@@ -1375,11 +1417,8 @@ int render_thread(SceSize args, void *argp)
 				sceGumDrawArray(GU_SPRITES, 
 					GU_TEXTURE_32BITF | PSPVIRT_GU_TEXTURE_FORMAT | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
 					1 * 2, 0, v);
-				gScreen->EndList();
-				
 				//q3
 				v = (VERT *)sceGuGetMemory(sizeof(VERT) * 2 * 1);
-				gScreen->StartList();
 				sceGuTexImage(0,  //mipmaplevel
 					512, 512,  //width, height
 					gu_data.virt_sl_pixelpitch, //buffer width
@@ -1401,11 +1440,8 @@ int render_thread(SceSize args, void *argp)
 				sceGumDrawArray(GU_SPRITES, 
 					GU_TEXTURE_32BITF | PSPVIRT_GU_TEXTURE_FORMAT | GU_VERTEX_32BITF | GU_TRANSFORM_2D,
 					1 * 2, 0, v);
-				gScreen->EndList();
-
 				//q4
 				v = (VERT *)sceGuGetMemory(sizeof(VERT) * 2 * 1);
-				gScreen->StartList();
 				sceGuTexImage(0,  //mipmaplevel
 					512, 512,  //width, height
 					gu_data.virt_sl_pixelpitch, //buffer width
@@ -1436,15 +1472,26 @@ int render_thread(SceSize args, void *argp)
 				//StartList();
 				danzeff_render();
 			}
-			gScreen->EndList();
+			render_end_list();
 			gfx_unlock();
+#if LINKS_PERF
+			frame_hold_us = psp_diag_time_us() - frame_lock_us;
+#endif
 
 			/* flipping */
+			PSP_PERF_R_ENTER(PERF_R_VSYNC);
 			sceDisplayWaitVblankStart();
+			PSP_PERF_R_LEAVE();
+			PSP_PERF_R_ENTER(PERF_R_SWAP);
 			gScreen->SwapBuffers();
+			PSP_PERF_R_LEAVE();
+			PSP_PERF_R_LEAVE();	/* PERF_R_BUILD */
 
 			{
 				unsigned long frame_elapsed_us = psp_diag_time_us() - frame_started_us;
+#if LINKS_PERF
+				PSP_PERF_RENDER_FRAME((unsigned)frame_elapsed_us, (unsigned)s_perfFrameGeUs, (unsigned)frame_hold_us);
+#endif
 				if (frame_elapsed_us >= 30000UL)
 					psp_diag_log("GU_FRAME_SLOW", "thread=%d frame=%u duration_us=%lu mouse=(%d,%d) dirty_after=%d",
 						(int)sceKernelGetThreadId(), rendered_frames, frame_elapsed_us, frame_mouse_x,
@@ -1453,7 +1500,9 @@ int render_thread(SceSize args, void *argp)
 			}
 		}
 
+		PSP_PERF_R_ENTER(PERF_R_IDLE);
 		sceKernelDelayThread(1000); /* yield for 1 ms; rendering is dirty-flag driven */
+		PSP_PERF_R_LEAVE();
 	}
 	psp_diag_log("GU_THREAD", "render exit uid=%d", (int)sceKernelGetThreadId());
 	return 0;
@@ -1721,6 +1770,8 @@ void pspgu_draw_bitmap(struct graphics_device *dev,struct bitmap* hndl, int x, i
 
 	CLIP_PREFACE
 
+	PSP_PERF_COUNT(PERF_C_BLIT, 1);
+	PSP_PERF_COUNT(PERF_C_BLIT_PX, xs*ys);
 	scr_start=(unsigned char*)(gu_data.virtbuffer+y*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size);
 	for(;ys;ys--){
 		memcpy(scr_start,data,xs*gu_data.virt_pixel_size);
@@ -1756,6 +1807,8 @@ static void pspgu_fill_area(struct graphics_device *dev, int left, int top, int 
 
 	FILL_CLIP_PREFACE
 
+	PSP_PERF_COUNT(PERF_C_FILL, 1);
+	PSP_PERF_COUNT(PERF_C_FILL_PX, (right-left)*(bottom-top));
 	dest=gu_data.virtbuffer+top*gu_data.virt_sl_bytepitch+left*gu_data.virt_pixel_size;
 	for (y=bottom-top;y;y--){
 		pixel_set(dest,(right-left)*gu_data.virt_pixel_size,&color);
@@ -1770,6 +1823,8 @@ static void pspgu_draw_hline(struct graphics_device *dev, int left, int y, int r
 	unsigned char *dest;
 	HLINE_CLIP_PREFACE
 
+	PSP_PERF_COUNT(PERF_C_FILL, 1);
+	PSP_PERF_COUNT(PERF_C_FILL_PX, right-left);
 	dest=gu_data.virtbuffer+y*gu_data.virt_sl_bytepitch+left*gu_data.virt_pixel_size;
 	pixel_set(dest,(right-left)*gu_data.virt_pixel_size,&color);
 	END_GR
@@ -1782,6 +1837,8 @@ static void pspgu_draw_vline(struct graphics_device *dev, int x, int top, int bo
 	int y;
 	VLINE_CLIP_PREFACE
 
+	PSP_PERF_COUNT(PERF_C_FILL, 1);
+	PSP_PERF_COUNT(PERF_C_FILL_PX, bottom-top);
 	dest=gu_data.virtbuffer+top*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size;
 	for (y=(bottom-top);y;y--){
 		memcpy(dest,&color,gu_data.virt_pixel_size);
@@ -1798,6 +1855,8 @@ static int pspgu_hscroll(struct graphics_device *dev, struct rect_set **ignore, 
 	int len;
 	HSCROLL_CLIP_PREFACE
 
+	PSP_PERF_COUNT(PERF_C_SCROLL, 1);
+	PSP_PERF_COUNT(PERF_C_SCROLL_PX, (dev->clip.x2-dev->clip.x1)*(dev->clip.y2-dev->clip.y1));
 	ignore=NULL;
 	if (sc>0){
 		len=(dev->clip.x2-dev->clip.x1-sc)*gu_data.virt_pixel_size;
@@ -1831,6 +1890,8 @@ static int pspgu_vscroll(struct graphics_device *dev, struct rect_set **ignore, 
 
 	VSCROLL_CLIP_PREFACE
 
+	PSP_PERF_COUNT(PERF_C_SCROLL, 1);
+	PSP_PERF_COUNT(PERF_C_SCROLL_PX, (dev->clip.x2-dev->clip.x1)*(dev->clip.y2-dev->clip.y1));
 	ignore=NULL;
 	len=(dev->clip.x2-dev->clip.x1)*gu_data.virt_pixel_size;
 	if (sc>0){

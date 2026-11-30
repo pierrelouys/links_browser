@@ -6,6 +6,7 @@
 #include "links.h"
 #ifdef PSP
 #include "psp_diag.h"
+#include "psp_perf.h"
 #include "psp_net_compat.h"
 #ifdef PSP
 #include <pspnet_inet.h>
@@ -198,6 +199,7 @@ static int psp_tls_handshake_worker(SceSize args, void *argp)
     struct psp_tls_handshake_job *job;
     (void)args;
     (void)argp;
+    PSP_PERF_REGISTER_TLS();
     for (;;) {
         if (sceKernelWaitSema(psp_tls_sema, 1, NULL) < 0) break;
         if (psp_tls_quit) break;

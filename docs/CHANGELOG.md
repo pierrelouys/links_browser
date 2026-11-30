@@ -3,6 +3,10 @@
 Newest first. One sentence per version; the version is the timestamp in the release zip name.
 
 
+## 20261130_021511
+
+Idle stick samples no longer redraw the cursor or mark the screen dirty (the render thread was rebuilding full frames continuously while idle), the 10 ms controller poll uses the non-blocking `sceCtrlPeekBufferPositive` instead of waiting for vblank, and each frame is submitted as one display list instead of four Start/Finish/Sync cycles (vertex memory is now taken after `StartList()`); built on 20261130_012328 with the busy/idle instrumentation still on by default.
+
 ## 20261130_003220
 
 Fixed every connection after the first failing with ENOTCONN and the browser then freezing: the socket poll layer now translates newlib descriptors to native sceNetInet socket ids before calling `sceNetInetPoll()` (they were passed untranslated, so every socket looked permanently ready and `connect()` appeared to finish instantly), connect completion is confirmed with `getpeername()`, and a resolver lookup that never returns is aborted after 10 s.

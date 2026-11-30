@@ -26,6 +26,10 @@ CFLAGS += -ffunction-sections -fdata-sections
 # sample, per-poll, slow-callback records) in links2.log.
 DIAG_VERBOSE ?= 0
 CFLAGS += -DLINKS_DIAG_VERBOSE=$(DIAG_VERBOSE)
+
+# `make PERF=0` compiles out the busy/idle instrumentation (src/psp_perf.c).
+PERF ?= 1
+CFLAGS += -DLINKS_PERF=$(PERF)
 CXXFLAGS = -std=gnu++11 -fno-exceptions -fno-rtti
 
 LINKS_OBJS = \
@@ -39,7 +43,7 @@ LINKS_OBJS = \
  src/regexp.o src/sched.o src/select.o src/session.o src/smb.o src/svgalib.o src/terminal.o src/tiff.o \
  src/types.o src/url.o src/view.o src/view_gr.o src/win32.o src/x.o src/xbm.o
 
-PSP_OBJS = src/psp_main.o src/psp.o src/psp_network.o src/psp_utility.o src/psp_diag.o src/psp_tls.o src/psp_memory.o src/psp_oom.o src/psp_nf_ui.o src/psp/pspgu.o \
+PSP_OBJS = src/psp_main.o src/psp.o src/psp_network.o src/psp_utility.o src/psp_diag.o src/psp_perf.o src/psp_tls.o src/psp_memory.o src/psp_oom.o src/psp_nf_ui.o src/psp/pspgu.o \
  src/psp/screen/Screen.o src/psp/vram/valloc.o src/psp/danzeff/danzeff.o
 
 OBJS = $(LINKS_OBJS) $(PSP_OBJS)
@@ -51,6 +55,7 @@ src/psp_memory.o src/psp_main.o src/session.o src/psp_nf_ui.o: src/psp_memory.h
 src/psp_nf_ui.o src/session.o src/view.o src/view_gr.o src/bfu.o: src/psp_nf_ui.h
 src/psp_diag.o src/psp_utility.o src/psp_network.o src/psp_main.o src/main.o src/psp_memory.o src/psp_oom.o src/select.o src/sched.o src/psp/pspgu.o: src/psp_diag.h
 src/psp_oom.o src/psp_main.o src/select.o src/session.o: src/psp_oom.h
+src/psp_perf.o src/psp_diag.o src/psp_main.o src/select.o src/connect.o src/psp/pspgu.o: src/psp_perf.h
 src/psp_network.o src/psp_utility.o src/psp/pspgu.o src/bfu.o src/jsint.o: src/psp_utility.h
 
 # Static wolfSSL must precede the libraries it references. PSP system import
