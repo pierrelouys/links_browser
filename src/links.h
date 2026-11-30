@@ -1186,6 +1186,7 @@ struct k_conn {
 	unsigned char *host;
 	int port;
 	int conn;
+	void *ssl;	/* live TLS session kept with the socket (NULL for plain connections) */
 	ttime timeout;
 	ttime add_time;
 };
@@ -1349,6 +1350,7 @@ void exception(struct connection *);
 #if defined(PSP) && defined(HAVE_SSL)
 void psp_ssl_handshake_cancel(struct connection *);
 void psp_ssl_connection_free(struct connection *);
+void psp_ssl_free_detached(SSL *);
 #endif
 void close_socket(int *);
 void make_connection(struct connection *, int, int *, void (*)(struct connection *));

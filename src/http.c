@@ -143,7 +143,9 @@ void http_end_request(struct connection *c, int notrunc)
 	}
 	if (c->info && !((struct http_connection_info *)c->info)->close 
 #ifdef HAVE_SSL
-	&& (!c->ssl) /* We won't keep alive ssl connections */
+	/* TLS connections are kept alive together with their wolfSSL session
+	 * (see add_keepalive_socket); only a not-yet-created session marker is refused. */
+	&& (c->ssl != (SSL *)-1)
 #endif
 	&& (!http_bugs.bug_post_no_keepalive || !strchr(c->url, POST_CHAR))) {
 		add_keepalive_socket(c, HTTP_KEEPALIVE_TIMEOUT);

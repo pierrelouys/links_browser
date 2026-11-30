@@ -188,7 +188,7 @@ static void psp_ssl_begin_retry(void *data);
  * fragmented, sceKernelCreateThread() failed with 0x80020190 (no memory) and
  * every later HTTPS request was aborted.  A persistent thread cannot fail that
  * way after startup, and costs one semaphore signal per step instead. */
-#define PSP_TLS_WORKER_STACK (96 * 1024)
+#define PSP_TLS_WORKER_STACK (256 * 1024)
 /* Stack high-water instrumentation: when the worker starts it paints its unused
  * stack with PSP_TLS_STACK_FILL; after every job it scans for the first byte
  * that is no longer painted. PSP_TLS_STACK_MARGIN bytes at the bottom are left
@@ -392,17 +392,10 @@ static void psp_tls_drain_deferred_frees(void)
 /* Release a connection's SSL object without ever entering SINGLE_THREADED
  * wolfSSL concurrently with the handshake worker. Other connections' SSL
  * objects are queued for freeing at the next worker-completion poll. */
-void psp_ssl_connection_free(struct connection *c)
+void psp_ssl_free_detached(SSL *ssl)
 {
     struct psp_tls_deferred_free *item;
-    SSL *ssl;
-    if (!c || !c->ssl) return;
-    if (c->ssl == (SSL *)-1) {
-        c->ssl = NULL;
-        return;
-    }
-    ssl = c->ssl;
-    c->ssl = NULL;
+    if (!ssl || ssl == (SSL *)-1) return;
     if (!psp_tls_worker_active) {
         SSL_free(ssl);
         return;
@@ -412,6 +405,19 @@ void psp_ssl_connection_free(struct connection *c)
     item->next = psp_tls_deferred_frees;
     psp_tls_deferred_frees = item;
     psp_diag_log("TLS_WORKER", "deferred SSL_free while worker owns wolfSSL");
+}
+
+void psp_ssl_connection_free(struct connection *c)
+{
+    SSL *ssl;
+    if (!c || !c->ssl) return;
+    if (c->ssl == (SSL *)-1) {
+        c->ssl = NULL;
+        return;
+    }
+    ssl = c->ssl;
+    c->ssl = NULL;
+    psp_ssl_free_detached(ssl);
 }
 
 static void psp_ssl_handshake_poll(void *data)

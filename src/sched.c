@@ -322,6 +322,9 @@ int get_keepalive_socket(struct connection *c)
 	cc = k->conn;
 	del_from_list(k);
 	mem_free(k->host);
+#ifdef HAVE_SSL
+	if (k->ssl) c->ssl = (SSL *)k->ssl;	/* resume on the live TLS session: no new handshake */
+#endif
 	mem_free(k);
 	c->sock1 = cc;
 	return 0;
@@ -330,7 +333,13 @@ int get_keepalive_socket(struct connection *c)
 void abort_all_keepalive_connections(void)
 {
 	struct k_conn *k;
-	foreach(k, keepalive_connections) mem_free(k->host), close(k->conn);
+	foreach(k, keepalive_connections) {
+		mem_free(k->host);
+		close(k->conn);
+#if defined(PSP) && defined(HAVE_SSL)
+		psp_ssl_free_detached((SSL *)k->ssl);
+#endif
+	}
 	free_list(keepalive_connections);
 	check_keepalive_connections();
 }
@@ -411,11 +420,21 @@ void add_keepalive_socket(struct connection *c, ttime timeout)
 		goto del;
 	}
 	k = mem_alloc(sizeof(struct k_conn));
+	k->ssl = NULL;
 	if ((k->port = get_port(c->url)) == -1 || !(k->protocol = get_protocol_handle(c->url)) || !(k->host = get_host_and_pass(c->url))) {
 		mem_free(k);
+#if defined(PSP) && defined(HAVE_SSL)
+		psp_ssl_connection_free(c);
+#endif
 		del_connection(c);
 		goto close;
 	}
+#ifdef HAVE_SSL
+	if (c->ssl && c->ssl != (SSL *)-1) {
+		k->ssl = c->ssl;	/* the list owns the TLS session now */
+		c->ssl = NULL;
+	}
+#endif
 	k->conn = c->sock1;
 	k->timeout = timeout;
 	k->add_time = get_time();
@@ -439,6 +458,9 @@ void del_keepalive_socket(struct k_conn *kc)
 {
 	del_from_list(kc);
 	close(kc->conn);
+#if defined(PSP) && defined(HAVE_SSL)
+	psp_ssl_free_detached((SSL *)kc->ssl);
+#endif
 	mem_free(kc->host);
 	mem_free(kc);
 }
