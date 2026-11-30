@@ -175,7 +175,7 @@ static int diag_tag_forces_flush(const char *tag)
 {
     return tag && (!strcmp(tag, "ERR") || !strcmp(tag, "ERROR") ||
         !strcmp(tag, "FATAL") || !strcmp(tag, "BOOT") || !strcmp(tag, "LOG") ||
-        !strcmp(tag, "THREAD") || !strcmp(tag, "TLS_WORKER") ||
+        !strcmp(tag, "THREAD") || !strcmp(tag, "TLS_WORKER") || !strcmp(tag, "TLS_STACK") ||
         !strcmp(tag, "SESSION") || !strcmp(tag, "MEMORY"));
 }
 

@@ -1338,46 +1338,80 @@ extern int n_fonts; /* Number of fonts. font number 0 is system_font (it's
 		     * for special purpose.
 		     */
 
-/* The compressed glyph PNGs live outside the executable. Keep the file open
- * after the first glyph request, but only read one glyph into RAM at a time.
+/* The compressed glyph PNGs live outside the executable. The file stays open
+ * after the first glyph request and each glyph is fetched with a single
+ * lseek()+read() into a fixed, 64-byte-aligned scratch buffer. Only the main
+ * thread loads glyphs, so one shared buffer is enough; it also means no heap
+ * block is held (or leaked by an out-of-memory unwind) while a glyph decodes.
+ *
+ * Every glyph is checked for the PNG signature and the closing IEND chunk
+ * before it is handed to libpng. A bad read closes the handle so the next
+ * attempt starts from a fresh one.
  */
-static FILE *font_data_file;
-static int font_data_failed;
+#define FONT_GLYPH_MAX 8192	/* largest glyph in the table is 4775 bytes */
+#define FONT_GLYPH_ATTEMPTS 3
 
-static unsigned char *read_font_data(int offset, int length)
+static int font_data_fd = -1;
+static int font_data_opened_once;
+static int font_data_missing;
+static unsigned char font_glyph_buf[FONT_GLYPH_MAX] __attribute__((aligned(64)));
+
+static const unsigned char font_png_signature[8] =
+	{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+static const unsigned char font_png_iend[12] =
+	{ 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82 };
+
+static void close_font_data(void)
 {
-	unsigned char *data;
+	if (font_data_fd >= 0) {
+		close(font_data_fd);
+		font_data_fd = -1;
+	}
+}
 
-	if (font_data_failed || offset < 0 || length <= 0) return NULL;
-	if (!font_data_file) {
-		font_data_file = fopen("./.links/font_data.bin", "rb");
-		if (!font_data_file) {
-			font_data_failed = 1;
-			error((unsigned char *)"Unable to open .links/font_data.bin; bundled fonts are unavailable.");
+/* Returns the scratch buffer holding one verified glyph PNG, or NULL.
+ * reopen != 0 discards the current handle first (used for retries). */
+static unsigned char *read_font_data(int offset, int length, int reopen)
+{
+	int got = 0;
+
+	if (font_data_missing || offset < 0 ||
+	    length < (int)(sizeof(font_png_signature) + sizeof(font_png_iend)) ||
+	    length > FONT_GLYPH_MAX) return NULL;
+	if (reopen) close_font_data();
+	if (font_data_fd < 0) {
+		font_data_fd = open("./.links/font_data.bin", O_RDONLY);
+		if (font_data_fd < 0) {
+			/* Missing asset: give up for good. A handle that opened before
+			 * and now fails is treated as a transient fault instead. */
+			if (!font_data_opened_once) {
+				font_data_missing = 1;
+				error((unsigned char *)"Unable to open .links/font_data.bin; bundled fonts are unavailable.");
+			}
 			return NULL;
 		}
-		/* Avoid a persistent stdio buffer; glyph reads are already bounded. */
-		setvbuf(font_data_file, NULL, _IONBF, 0);
+		font_data_opened_once = 1;
 	}
 
-	if (fseek(font_data_file, (long)offset, SEEK_SET)) {
-		error((unsigned char *)"Unable to seek in .links/font_data.bin (offset %d).", offset);
-		font_data_failed = 1;
-		fclose(font_data_file);
-		font_data_file = NULL;
+	if (lseek(font_data_fd, (off_t)offset, SEEK_SET) != (off_t)offset) {
+		close_font_data();
 		return NULL;
 	}
-
-	data = mem_alloc((size_t)length);
-	if (fread(data, 1, (size_t)length, font_data_file) != (size_t)length) {
-		mem_free(data);
-		error((unsigned char *)"Unable to read glyph data from .links/font_data.bin (offset %d, length %d).", offset, length);
-		font_data_failed = 1;
-		fclose(font_data_file);
-		font_data_file = NULL;
+	while (got < length) {
+		int r = read(font_data_fd, font_glyph_buf + got, (size_t)(length - got));
+		if (r <= 0) {
+			close_font_data();
+			return NULL;
+		}
+		got += r;
+	}
+	if (memcmp(font_glyph_buf, font_png_signature, sizeof(font_png_signature)) ||
+	    memcmp(font_glyph_buf + length - sizeof(font_png_iend), font_png_iend,
+		   sizeof(font_png_iend))) {
+		close_font_data();
 		return NULL;
 	}
-	return data;
+	return font_glyph_buf;
 }
 
 /* Returns a pointer to a structure describing the letter found or NULL
@@ -1435,9 +1469,13 @@ void my_png_warning(png_structp a, png_const_charp b)
 {
 }
 
-void my_png_error(png_structp a, png_const_charp error_string)
+/* libpng error callback for glyph PNGs. It must not return: libpng calls
+ * longjmp() on the jump buffer right after this callback, and load_char()
+ * installs that buffer with setjmp(), so unwind there. */
+void my_png_error(png_structp png_ptr, png_const_charp error_string)
 {
-	error("Error when loading compiled-in font: %s.",error_string);
+	error("Error when loading bundled font glyph: %s.",error_string);
+	longjmp(png_jmpbuf(png_ptr),1);
 }
 
 /* Loads width and height of the PNG (nothing is scaled). Style table is
@@ -1461,27 +1499,43 @@ inline static void load_metric(int *x, int *y, int char_number, int *style_table
 /* The data tha fall out of this function express this: 0 is paper. 255 is ink. 34
  * is 34/255ink+(255-34)paper. No gamma is involved in this formula, as you can see.
  * The multiplications and additions take place in photon space.
+ *
+ * Returns 0 on success. If libpng reports an error (my_png_error() unwinds to
+ * the setjmp() below) everything allocated here is released, *dest is NULL
+ * and -1 is returned, so a bad glyph can never take the browser down.
  */
-static void load_char(unsigned char **dest, int *x, int *y, 
+static int load_char(unsigned char **dest, int *x, int *y, 
 unsigned char *png_data, int png_length, struct style *style)
 {
-	png_structp png_ptr;
-	png_infop info_ptr;
+	png_structp volatile png_ptr;
+	png_infop volatile info_ptr;
+	unsigned char * volatile pixels = NULL;
+	unsigned char ** volatile ptrs = NULL;
 	double gamma;
 	int y1,number_of_passes;
-	unsigned char **ptrs;
 	struct read_work work;
 
+	*dest = NULL;
+	*x = 0;
+	*y = 0;
 	work.pointer = png_data;
 	work.length = png_length;
 	
 	png_ptr=png_create_read_struct(PNG_LIBPNG_VER_STRING,
 			NULL, my_png_error, my_png_warning);
+	if (!png_ptr) return -1;
 	info_ptr=png_create_info_struct(png_ptr);
+	if (!info_ptr){
+		png_structp p = png_ptr;
+		png_destroy_read_struct(&p, NULL, NULL);
+		return -1;
+	}
+	if (setjmp(png_jmpbuf(png_ptr))) goto fail;
 	png_set_read_fn(png_ptr,&work,(png_rw_ptr)&read_stored_data);
 	png_read_info(png_ptr, info_ptr);
 	*x=png_get_image_width(png_ptr,info_ptr);
 	*y=png_get_image_height(png_ptr,info_ptr);
+	if (*x<=0||*y<=0) goto fail;
 	if (png_get_gAMA(png_ptr,info_ptr, &gamma))
 		png_set_gamma(png_ptr, 1.0, gamma);
 	else
@@ -1505,7 +1559,7 @@ unsigned char *png_data, int png_length, struct style *style)
 #ifdef HAVE_PNG_SET_RGB_TO_GRAY
 			png_set_rgb_to_gray(png_ptr,1,54.0/256,183.0/256);
 #else
-			goto end;
+			goto blank;
 #endif
 		}
 		if (color_type & PNG_COLOR_MASK_ALPHA){
@@ -1516,7 +1570,7 @@ unsigned char *png_data, int png_length, struct style *style)
 #ifdef HAVE_PNG_SET_RGB_TO_GRAY
 			png_set_rgb_to_gray(png_ptr, 1, 54.0/256, 183.0/256);
 #else
-			goto end;
+			goto blank;
 #endif
 		}
 		
@@ -1528,29 +1582,54 @@ unsigned char *png_data, int png_length, struct style *style)
 	png_read_update_info(png_ptr,info_ptr);
 	if (*x && (unsigned)*x * (unsigned)*y / (unsigned)*x != (unsigned)*y) overalloc();
 	if ((unsigned)*x * (unsigned)*y > MAXINT) overalloc();
-	*dest=mem_alloc(*x*(*y));
+	pixels=mem_alloc(*x*(*y));
 	if ((unsigned)*y > MAXINT / sizeof(*ptrs)) overalloc();
 	ptrs=mem_alloc(*y*sizeof(*ptrs));
-	for (y1=0;y1<*y;y1++) ptrs[y1]=*dest+*x*y1;
+	for (y1=0;y1<*y;y1++) ptrs[y1]=pixels+*x*y1;
 	for (;number_of_passes;number_of_passes--){
 		png_read_rows(png_ptr, ptrs, NULL, *y);
 	}
 	png_read_end(png_ptr, NULL);
-	png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+	{
+		png_structp p = png_ptr;
+		png_infop i = info_ptr;
+		png_destroy_read_struct(&p, &i, NULL);
+	}
 	mem_free(ptrs);
-	return;
+	*dest = pixels;
+	return 0;
+
 #ifndef HAVE_PNG_SET_RGB_TO_GRAY
-	end:
+	blank:
 	if (*x && (unsigned)*x * (unsigned)*y / (unsigned)*x != (unsigned)*y) overalloc();
 	if ((unsigned)*x * (unsigned)*y > MAXINT) overalloc();
-	*dest=mem_calloc(*x*(*y));
-	return;
+	pixels=mem_calloc(*x*(*y));
+	{
+		png_structp p = png_ptr;
+		png_infop i = info_ptr;
+		png_destroy_read_struct(&p, &i, NULL);
+	}
+	*dest = pixels;
+	return 0;
 #endif
+
+	fail:
+	{
+		png_structp p = png_ptr;
+		png_infop i = info_ptr;
+		png_destroy_read_struct(&p, &i, NULL);
+	}
+	if (ptrs) mem_free(ptrs);
+	if (pixels) mem_free(pixels);
+	*dest = NULL;
+	*x = 0;
+	*y = 0;
+	return -1;
 }
 
 /* Like load_char, but we dictate the y.
  */
-static void load_scaled_char(void **dest, int *x, int y,
+static int load_scaled_char(void **dest, int *x, int y,
 unsigned char *png_data, int png_length, struct style *style)
 {
 	unsigned char *interm;
@@ -1559,14 +1638,18 @@ unsigned char *png_data, int png_length, struct style *style)
 	int ix, iy, y0, x0, c;
 	float conv0, conv1,sharpness,contrast;
 
-	load_char(&interm, &ix,&iy,png_data, png_length,style);
+	if (load_char(&interm, &ix,&iy,png_data, png_length,style)){
+		*dest=NULL;
+		*x=0;
+		return -1;
+	}
 	if (style->mono_space>=0)
 		*x=compute_width(style->mono_space, style->mono_height, y);
 	else
 		*x=compute_width(ix,iy,y);
 	if (display_optimize) *x*=3;
 	scale_gray(interm, ix,iy, (unsigned char **)dest, *x, y);
-	if (y>32||y<=0) return ; /* No convolution */
+	if (y>32||y<=0) return 0; /* No convolution */
 	ix=*x+2; /* There is one-pixel border around */
 	iy=y+2;
 	if (ix && (unsigned)ix * (unsigned)iy / (unsigned)ix != (unsigned)iy) overalloc();
@@ -1606,6 +1689,7 @@ unsigned char *png_data, int png_length, struct style *style)
 		i2ptr+=2;
 	}
 	mem_free(interm2);
+	return 0;
 }
 
 /* Adds required entry into font_cache and returns pointer to the entry.
@@ -1629,19 +1713,34 @@ struct font_cache_entry *supply_color_cache_entry (struct graphics_driver
 
 	found=lru_lookup(&font_cache, &template, letter->bw_list);
 	if (!found){
-		unsigned char *glyph_data;
+		int attempt, loaded=0;
 		found=mem_alloc(sizeof(*found));
 		found->bitmap.y=style->height;
-		glyph_data=read_font_data(letter->begin, letter->length);
-		if (glyph_data){
-			load_scaled_char(&(found->bitmap.data),&(found->bitmap.x),
-				found->bitmap.y, glyph_data, letter->length, style);
-			mem_free(glyph_data);
-		}else{
-			/* Keep rendering safely if the external font asset is missing. */
-			found->bitmap.x=style->mono_space>=0 ?
-				compute_width(style->mono_space, style->mono_height, style->height) : 1;
-			if (display_optimize) found->bitmap.x*=3;
+		/* A glyph that fails to read or decode is retried on a fresh file
+		 * handle before giving up. */
+		for (attempt=0; attempt<FONT_GLYPH_ATTEMPTS && !loaded; attempt++){
+			unsigned char *glyph_data=read_font_data(letter->begin,
+				letter->length, attempt);
+			if (!glyph_data){
+				if (font_data_missing) break;
+				continue;
+			}
+			if (!load_scaled_char(&(found->bitmap.data),&(found->bitmap.x),
+				found->bitmap.y, glyph_data, letter->length, style))
+				loaded=1;
+		}
+		if (!loaded){
+			/* Missing asset or unreadable glyph: keep rendering with a blank
+			 * glyph of the correct advance width so the layout is unchanged. */
+			int w;
+			if (style->mono_space>=0)
+				w=compute_width(style->mono_space, style->mono_height, style->height);
+			else if (letter->xsize>0 && letter->ysize>0)
+				w=compute_width(letter->xsize, letter->ysize, style->height);
+			else w=1;
+			if (w<1) w=1;
+			if (display_optimize) w*=3;
+			found->bitmap.x=w;
 			found->bitmap.data=mem_calloc((size_t)found->bitmap.x * found->bitmap.y);
 		}
 		do_free=1;
@@ -1990,11 +2089,9 @@ void init_dip(void)
 void shutdown_dip(void)
 {
 	destroy_font_cache();
-	if (font_data_file){
-		fclose(font_data_file);
-		font_data_file=NULL;
-	}
-	font_data_failed=0;
+	close_font_data();
+	font_data_opened_once=0;
+	font_data_missing=0;
 }
 
 void recode_font_name(unsigned char **name)

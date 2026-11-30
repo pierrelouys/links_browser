@@ -3,6 +3,14 @@
 Newest first. One sentence per version; the version is the timestamp in the release zip name.
 
 
+## 20261130_055900
+
+Doubled the persistent TLS worker thread's stack from 48 KiB to 96 KiB (wolfSSL is built without small-stack mode, so a handshake with a long RSA/ECC chain may need most of 48 KiB, and a stack overflow would silently corrupt neighbouring memory) and added a stack high-water measurement: the worker paints its unused stack at startup and writes a `TLS_STACK` line after any handshake that raises the peak by 1 KiB or more, or an `OVERFLOW` line if the painted area is reached; built on 20261130_054542.
+
+## 20261130_054542
+
+Fixed the crash that ended a session when one bundled-font glyph failed to decode (libpng "invalid distance too far back"): the glyph decoder had no error recovery point, so libpng's error callback returned into a jump with no valid target. Glyph decoding now unwinds cleanly, glyphs are fetched from `font_data.bin` with one aligned read (instead of one system call per byte), checked for the PNG signature and IEND chunk, retried on a fresh file handle up to three times, and replaced by a blank glyph of the correct width if they still cannot be loaded.
+
 ## 20261130_021511
 
 Idle stick samples no longer redraw the cursor or mark the screen dirty (the render thread was rebuilding full frames continuously while idle), the 10 ms controller poll uses the non-blocking `sceCtrlPeekBufferPositive` instead of waiting for vblank, and each frame is submitted as one display list instead of four Start/Finish/Sync cycles (vertex memory is now taken after `StartList()`); built on 20261130_012328 with the busy/idle instrumentation still on by default.

@@ -188,7 +188,47 @@ static void psp_ssl_begin_retry(void *data);
  * fragmented, sceKernelCreateThread() failed with 0x80020190 (no memory) and
  * every later HTTPS request was aborted.  A persistent thread cannot fail that
  * way after startup, and costs one semaphore signal per step instead. */
-#define PSP_TLS_WORKER_STACK (48 * 1024)
+#define PSP_TLS_WORKER_STACK (96 * 1024)
+/* Stack high-water instrumentation: when the worker starts it paints its unused
+ * stack with PSP_TLS_STACK_FILL; after every job it scans for the first byte
+ * that is no longer painted. PSP_TLS_STACK_MARGIN bytes at the bottom are left
+ * unpainted (the exact stack base is not known), so a scan that reaches the
+ * lowest painted byte means the stack is overflowing, not just "nearly full". */
+#define PSP_TLS_STACK_FILL 0xA5
+#define PSP_TLS_STACK_MARGIN 1024
+#define PSP_TLS_STACK_ENTRY_GAP 512
+static unsigned char *psp_tls_stack_low;
+static unsigned char *psp_tls_stack_high;
+static unsigned int psp_tls_stack_peak;
+
+static void psp_tls_stack_paint(void)
+{
+    volatile unsigned char marker = 0;
+    unsigned char *sp = (unsigned char *)&marker;
+    psp_tls_stack_high = (unsigned char *)((unsigned int)(sp - PSP_TLS_STACK_ENTRY_GAP) & ~15u);
+    psp_tls_stack_low = sp - PSP_TLS_WORKER_STACK + PSP_TLS_STACK_MARGIN;
+    memset(psp_tls_stack_low, PSP_TLS_STACK_FILL,
+        (size_t)(psp_tls_stack_high - psp_tls_stack_low));
+}
+
+static void psp_tls_stack_report(int result, int error)
+{
+    unsigned char *p = psp_tls_stack_low;
+    unsigned int used, painted;
+    if (!p) return;
+    while (p < psp_tls_stack_high && *p == PSP_TLS_STACK_FILL) p++;
+    painted = (unsigned int)(psp_tls_stack_high - psp_tls_stack_low);
+    used = (unsigned int)(psp_tls_stack_high - p) + PSP_TLS_STACK_ENTRY_GAP;
+    if (p == psp_tls_stack_low)
+        psp_diag_log("TLS_STACK", "OVERFLOW stack=%d painted=%u used>=%u job_result=%d job_error=%d",
+            PSP_TLS_WORKER_STACK, painted, used, result, error);
+    else if (psp_tls_stack_peak == 0 || used >= psp_tls_stack_peak + 1024) {
+        psp_diag_log("TLS_STACK", "peak=%u of %d bytes (free %u) job_result=%d job_error=%d",
+            used, PSP_TLS_WORKER_STACK, painted - (used - PSP_TLS_STACK_ENTRY_GAP),
+            result, error);
+    }
+    if (used > psp_tls_stack_peak) psp_tls_stack_peak = used;
+}
 static SceUID psp_tls_thread = -1;
 static SceUID psp_tls_sema = -1;
 static volatile int psp_tls_quit;
@@ -200,6 +240,7 @@ static int psp_tls_handshake_worker(SceSize args, void *argp)
     (void)args;
     (void)argp;
     PSP_PERF_REGISTER_TLS();
+    psp_tls_stack_paint();
     for (;;) {
         if (sceKernelWaitSema(psp_tls_sema, 1, NULL) < 0) break;
         if (psp_tls_quit) break;
@@ -216,6 +257,7 @@ static int psp_tls_handshake_worker(SceSize args, void *argp)
             job->error = job->result == WOLFSSL_SUCCESS ? 0 :
                 wolfSSL_get_error(job->ssl, job->result);
         }
+        psp_tls_stack_report(job->result, job->error);
         /* The main thread polls done before consuming result/error. */
         job->done = 1;
     }
