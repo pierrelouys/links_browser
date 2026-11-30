@@ -7,7 +7,6 @@
 #include "links.h"
 #ifdef PSP
 #include "psp.h"
-#include "psp_diag.h"
 #endif
 
 int retval = RET_OK;
@@ -388,11 +387,6 @@ void initialize_all_subsystems_2(void)
 
 void terminate_all_subsystems(void)
 {
-#ifdef PSP
-	/* Remove the passive network watchdog while the scheduler timer list is
-	 * still intact; shutdown below aborts connections and closes GU. */
-	psp_network_diag_stop();
-#endif
 	if (!F) af_unix_close();
 	check_bottom_halves();
 	abort_all_downloads();

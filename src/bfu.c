@@ -4,9 +4,6 @@
  */
 
 #include "links.h"
-#ifdef PSP
-#include "psp_utility.h"
-#endif
 
 int menu_font_size=G_BFU_DEFAULT_FONT_SIZE;
 
@@ -2039,18 +2036,6 @@ int msg_box_button(struct dialog_data *dlg, struct dialog_item_data *di)
 	return 0;
 }
 
-#ifdef PSP
-static int psp_is_system_error_title(unsigned char *title)
-{
-	return title == TEXT(T_ERROR) ||
-		title == TEXT(T_DOWNLOAD_ERROR) ||
-		title == TEXT(T_ERROR_WHILE_POSTING_FORM) ||
-		title == TEXT(T_SAVE_ERROR) ||
-		title == TEXT(T_CONFIG_ERROR) ||
-		title == TEXT(T_JAVASCRIPT_ERROR);
-}
-#endif
-
 void msg_box(struct terminal *term, struct memory_list *ml, unsigned char *title, int align, /*unsigned char *text, void *data, int n,*/ ...)
 {
 	struct dialog *dlg;
@@ -2107,30 +2092,6 @@ void msg_box(struct terminal *term, struct memory_list *ml, unsigned char *title
 	va_end(ap);
 	dlg->items[i].type = D_END;
 	add_to_ml(&ml, dlg, udata, NULL);
-#ifdef PSP
-	/* Use the firmware message utility for browser error/alert classes.  The
-	 * browser's dialog allocator remains the owner until the system dialog
-	 * returns, then the same memory list is released as cancel_dialog would. */
-	if (term && n == 1 && psp_is_system_error_title(title)) {
-		unsigned char *system_message = init_str();
-		unsigned char **part;
-		int system_message_len = 0;
-		void (*callback)(void *) = (void (*)(void *))dlg->items[0].udata;
-		/* Preserve the browser's error category as the first line, but let the
-		 * PSP firmware own the actual alert presentation and dismissal UI. */
-		add_to_str(&system_message, &system_message_len, _(title, term));
-		add_to_str(&system_message, &system_message_len, "\n\n");
-		for (part = udata; *part; part++)
-			add_to_str(&system_message, &system_message_len, _(*part, term));
-		psp_utility_message_show((const char *)system_message, 0, NULL);
-		mem_free(system_message);
-		/* Do not fall back to the old Links modal, even if the firmware utility
-		 * could not be started; still run the dialog's acknowledgement hook. */
-		if (callback) callback(dlg->udata2);
-		freeml(ml);
-		return;
-	}
-#endif
 	do_dialog(term, dlg, ml);
 }
 

@@ -19,7 +19,6 @@
 #include <pspdisplay.h>
 #include "psp.h"
 #include "psp_diag.h"
-#include "psp_utility.h"
 #include <stdarg.h>
 
 
@@ -61,7 +60,6 @@ extern "C" {
 #include <psp.h>
 #include <valloc.h>
 
-extern "C" int psp_network_init(void);
 
 static volatile int sf_danzeffOn = 0;
 static volatile int s_BbRowOffset = 0, s_BbColOffset = 0;
@@ -1220,26 +1218,6 @@ int render_thread(SceSize args, void *argp)
 
 	while (g_render_thread_running)
 	{
-		int utility_mode = psp_utility_render_mode();
-		if (utility_mode == 1) {
-			/* The main/event thread is entering or leaving a firmware modal UI. */
-			psp_utility_render_paused();
-			sceKernelDelayThread(1000);
-			continue;
-		}
-		if (utility_mode == 2) {
-			/* The SDK samples draw a frame before each utility update.  Keep a
-			 * neutral background while Sony's modal interface owns the display. */
-			gScreen->StartList();
-			sceGuClearColor(0xff202020);
-			sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
-			gScreen->EndList();
-			psp_utility_render_update();
-			sceDisplayWaitVblankStart();
-			gScreen->SwapBuffers();
-			sceKernelDelayThread(1000);
-			continue;
-		}
 		if (g_PSPEnableRendering && s_bbDirty)
 		{
 			unsigned long frame_started_us = psp_diag_time_us();
@@ -1551,19 +1529,8 @@ static unsigned char *pspgu_init_driver(unsigned char *param, unsigned char *ign
 		}
 	}
 
-	/* Start Input Timer and expose the GU worker to the Sony utility dialogs. */
+	/* Start Input Timer */
 	install_timer(10, pspInputThread, NULL);
-	psp_utility_renderer_started();
-	{
-		static int network_init_attempted = 0;
-		if (!network_init_attempted) {
-			int net_result;
-			network_init_attempted = 1;
-			net_result = psp_network_init();
-			psp_diag_log("NET_INIT", "psp_network_init result=%d", net_result);
-			psp_network_diag_start();
-		}
-	}
 
 	return NULL;
 }
@@ -1575,7 +1542,6 @@ static void pspgu_shutdown_driver(void)
 		SceUID render_id = g_render_thread_id;
 		int wait_result = 0;
 		int delete_result = 0;
-		psp_utility_renderer_stopped();
 		g_render_thread_running = 0;
 		psp_diag_log("GU_THREAD", "shutdown caller=%d render=%d",
 			(int)current_id, (int)render_id);

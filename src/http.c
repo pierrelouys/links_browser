@@ -6,8 +6,10 @@
 
 #include "links.h"
 #ifdef PSP
-#include "psp_diag.h"
 #include "psp_browser_compat.h"
+#endif
+#ifdef PSP
+#include "psp_diag.h"
 #endif
 
 struct http_connection_info {
@@ -133,9 +135,6 @@ int check_http_server_bugs(unsigned char *url, struct http_connection_info *info
 void http_end_request(struct connection *c, int notrunc)
 {
 	if (c->state == S_OK) {
-#ifdef PSP
-		psp_network_diag_http_success((const char *)c->url);
-#endif
 		if (c->cache) {
 			if (!notrunc) truncate_entry(c->cache, c->from, 1);
 			c->cache->incomplete = 0;

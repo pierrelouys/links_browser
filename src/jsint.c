@@ -33,7 +33,6 @@
 #include "links.h" 
 #ifdef PSP
 #include "psp_browser_compat.h"
-#include "psp_utility.h"
 #endif
 
 #ifdef JS
@@ -1373,15 +1372,6 @@ void js_upcall_alert(void * data)
 	else
 		txt=stracpy(s->string);
 	js_mem_free(s->string);
-#ifdef PSP
-	/* JavaScript alert() is a firmware message, never a Links modal. */
-	psp_utility_message_show((const char *)txt, 0, NULL);
-	__js_upcall_alert_ok_pressed(jsid);
-	mem_free(txt);
-	mem_free(jsid);
-	js_mem_free(s);
-	return;
-#else
 	msg_box(
 		term,   /* terminal */
 		getml(txt,jsid,NULL),   /* memory blocks to free */
@@ -1393,8 +1383,8 @@ void js_upcall_alert(void * data)
 		TEXT(T_OK),__js_upcall_alert_ok_pressed,B_ENTER|B_ESC,
 		TEXT(T_KILL_SCRIPT), __js_kill_script_pressed,NULL
 	);
+
 	js_mem_free(s);
-#endif
 }
 
 

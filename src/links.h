@@ -1163,17 +1163,6 @@ struct connection {
 	ttime psp_defer_until;
 	int psp_defers;
 	ttime psp_connect_probe_start;	/* first connect-completion probe, for the 3 s cap */
-	/* Observation-only progress markers used by runtime network diagnostics. */
-	unsigned long psp_net_started_us;
-	unsigned long psp_net_last_progress_us;
-	unsigned long psp_net_dns_done_us;
-	unsigned long psp_net_last_diag_us;
-	int psp_net_stage; /* 1=DNS, 2=TCP, 3=TLS, 4=socket I/O */
-	int psp_net_dns_ok;
-	int psp_net_tcp_ok;
-	int psp_net_tcp_attempted;
-	int psp_net_connect_error;
-	int psp_net_failure_logged;
 #endif
 };
 
