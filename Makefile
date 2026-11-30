@@ -43,7 +43,7 @@ LINKS_OBJS = \
  src/regexp.o src/sched.o src/select.o src/session.o src/smb.o src/svgalib.o src/terminal.o src/tiff.o \
  src/types.o src/url.o src/view.o src/view_gr.o src/win32.o src/x.o src/xbm.o
 
-PSP_OBJS = src/psp_main.o src/psp.o src/psp_network.o src/psp_utility.o src/psp_diag.o src/psp_perf.o src/psp_tls.o src/psp_memory.o src/psp_oom.o src/psp_nf_ui.o src/psp/pspgu.o \
+PSP_OBJS = src/psp_main.o src/psp.o src/psp_network.o src/psp_utility.o src/psp_diag.o src/psp_perf.o src/psp_tls.o src/psp_memory.o src/psp_oom.o src/psp_nf_ui.o src/psp_me_draw.o src/psp/pspgu.o \
  src/psp/screen/Screen.o src/psp/vram/valloc.o src/psp/danzeff/danzeff.o
 
 OBJS = $(LINKS_OBJS) $(PSP_OBJS)
@@ -62,6 +62,20 @@ src/psp_network.o src/psp_utility.o src/psp/pspgu.o src/bfu.o src/jsint.o: src/p
 # stubs are supplied by psp-gcc specs and build.mak; do not list them twice.
 LIBDIR += $(TLS_BUILD)/lib
 LIBS = -lwolfssl -lstdc++ -lpng -ljpeg -lz -lm -lpsputility -lpspgum -lpspgu -lpsprtc
+
+# Media Engine draw backend (custom firmware; src/psp_me_draw.c). `make ME_DRAW=0` runs the same
+# draw commands synchronously on the main CPU instead.
+ME_DRAW ?= 1
+ME_DIR = third_party/psp-media-engine-custom-core
+ME_PREFIX = third_party/me-core-install
+ifeq ($(ME_DRAW),1)
+CFLAGS += -DNH_USE_ME=1 -I$(ME_PREFIX)/include
+LIBDIR += $(ME_PREFIX)/lib
+LIBS := -lme-core -lme-core-lib $(LIBS)
+# the ME entry code is only reachable from the ME itself: keep it through --gc-sections
+LDFLAGS += -Wl,--undefined=meLibHandler
+endif
+EXTRA_CLEAN = $(ME_PREFIX) $(ME_DIR)/build-psp
 
 .PHONY: all tls-deps tls-check dist clean-dist clean-tls psplink-run
 all: tls-check $(TARGET).prx EBOOT.PBP dist
@@ -106,11 +120,42 @@ CXXFLAGS += -DGUSCREEN
 
 src/http.o src/jsint.o: src/psp_browser_compat.h
 
+# the ME headers use the plain `asm` keyword
+src/psp_me_draw.o: CFLAGS += -std=gnu99
+src/psp_me_draw.o src/psp/pspgu.o: src/psp_me_draw.h
+
+ifeq ($(ME_DRAW),1)
+# Builds the vendored Media Engine custom-core library into a private prefix (no write access to the
+# pspdev tree needed). Needs: pspdev toolchain (psp-prxgen, psp-fixup-imports, psp-build-exports), cmake, xxd.
+ME_DIR_ABS = $(abspath $(ME_DIR))
+ME_PREFIX_ABS = $(abspath $(ME_PREFIX))
+$(ME_PREFIX)/lib/libme-core.a:
+	@for tool in cmake xxd psp-prxgen psp-fixup-imports psp-build-exports; do \
+		command -v $$tool >/dev/null 2>&1 || { echo "ME core build: '$$tool' not found"; exit 1; }; \
+	done
+	mkdir -p $(ME_PREFIX_ABS)/lib $(ME_PREFIX_ABS)/include/me-core-mapper/kernel $(ME_DIR_ABS)/build-psp
+	cd $(ME_DIR_ABS)/build-psp && PSPDEV="$${PSPDEV:-$$(psp-config --pspdev-path)}" && export PSPDEV && \
+		{ cmake .. > cmake.log 2>&1 || { cat cmake.log; exit 1; }; } && \
+		$(MAKE) -j$(NPROC) me-core me-core-lib && \
+		cp libme-core.a libme-core-lib.a $(ME_PREFIX_ABS)/lib/
+	for h in $(ME_DIR_ABS)/*.h; do \
+		case "$$h" in *me-core-mapping.def.h) ;; *) cp "$$h" $(ME_PREFIX_ABS)/include/me-core-mapper/ ;; esac; \
+	done
+	cp $(ME_DIR_ABS)/kernel/*.h $(ME_PREFIX_ABS)/include/me-core-mapper/kernel/
+src/psp_me_draw.o: $(ME_PREFIX)/lib/libme-core.a
+$(TARGET).elf: $(ME_PREFIX)/lib/libme-core.a
+endif
+
 $(TARGET).elf: | tls-check
 
 # Drop unused function/data sections from the final PRX/ELF. Keep PSPSDK's
 # default PRX export table as a GC root; it is not referenced by app code.
-LDFLAGS += -Wl,--gc-sections -Wl,--undefined=__library_exports
+# The ME core's kcall import stubs (a library loaded at run time) stay unbound when --gc-sections is on
+# (kcall/kinit then return 0 without doing anything), so garbage collection is off while ME_DRAW=1.
+ifneq ($(ME_DRAW),1)
+LDFLAGS += -Wl,--gc-sections
+endif
+LDFLAGS += -Wl,--undefined=__library_exports
 
 ifeq ($(LINK_VERBOSE),1)
 LDFLAGS += -v

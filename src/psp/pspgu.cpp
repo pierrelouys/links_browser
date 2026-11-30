@@ -21,6 +21,7 @@
 #include "psp_diag.h"
 #include "psp_perf.h"
 #include "psp_utility.h"
+#include "psp_me_draw.h"
 #include <stdarg.h>
 
 
@@ -92,6 +93,7 @@ typedef struct gu_param_
 	int framesize, virtframesize;
 
 	unsigned char *virtbuffer;
+	unsigned char *texbuffer;	/* what the GE samples: VRAM copy of virtbuffer when the ME draws into RAM */
 
 } gu_param;
 
@@ -101,6 +103,7 @@ int border_left, border_right, border_top, border_bottom;
 int pspgu_colors;
 
 void pspgu_draw_bitmap(struct graphics_device *dev,struct bitmap* hndl, int x, int y);
+static void pspgu_draw_bitmap_direct(struct graphics_device *dev,struct bitmap* hndl, int x, int y);
 
 static unsigned char *pspgu_driver_param;
 extern struct graphics_driver pspgu_driver;
@@ -163,16 +166,16 @@ void psp_init();
 					background_y,background_y+arrow_height)\
 					&& !global_mouse_hidden){\
 					mouse_hidden=1;\
+					gfx_lock();\
 					hide_mouse();\
 				}else mouse_hidden=0;
 
-#define END_MOUSE if (mouse_hidden) show_mouse();
+#define END_MOUSE if (mouse_hidden) { show_mouse(); gfx_unlock(); }
 
-#define START_GR PSP_PERF_M_ENTER(PERF_M_DRAW); gfx_lock(); in_gr_operation=1;
+#define START_GR PSP_PERF_M_ENTER(PERF_M_DRAW); in_gr_operation=1;
 #define END_GR	\
 		END_MOUSE\
 		in_gr_operation=0;\
-		gfx_unlock();\
 		PSP_PERF_M_LEAVE();
 
 
@@ -425,8 +428,8 @@ static void pspgu_mouse_move(int dx, int dy, int fl)
 	}
 }
 
-#define mouse_getscansegment(buf,x,y,w) memcpy(buf,gu_data.virtbuffer+y*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size,w)
-#define mouse_drawscansegment(ptr,x,y,w) memcpy(gu_data.virtbuffer+y*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size,ptr,w);
+#define mouse_getscansegment(buf,x,y,w) me_draw_fence(),memcpy(buf,gu_data.virtbuffer+y*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size,w)
+#define mouse_drawscansegment(ptr,x,y,w) (me_draw_fence(),memcpy(gu_data.virtbuffer+y*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size,ptr,w))
 
 /* Flushes the background_buffer onscreen where it was originally taken from. */
 static void place_mouse_background(void)
@@ -443,7 +446,7 @@ static void place_mouse_background(void)
 
 		current_virtual_device_backup=current_virtual_device;
 		current_virtual_device=mouse_graphics_device;
-		pspgu_draw_bitmap(mouse_graphics_device, &bmp, background_x,
+		pspgu_draw_bitmap_direct(mouse_graphics_device, &bmp, background_x,
 			background_y);
 		current_virtual_device=current_virtual_device_backup;
 	}
@@ -521,7 +524,7 @@ static void place_mouse(void)
 		struct graphics_device * current_graphics_device_backup;
 		current_graphics_device_backup=current_virtual_device;
 		current_virtual_device=mouse_graphics_device;
-		pspgu_draw_bitmap(mouse_graphics_device, &bmp, mouse_x, mouse_y);
+		pspgu_draw_bitmap_direct(mouse_graphics_device, &bmp, mouse_x, mouse_y);
 		current_virtual_device=current_graphics_device_backup;
 	}
 	global_mouse_hidden=0;
@@ -1352,6 +1355,8 @@ int render_thread(SceSize args, void *argp)
 			 * on screen until something else made the buffer dirty. */
 			s_bbDirty = falsE;
 			gfx_lock();
+			{ static int first_frames = 0; if (first_frames < 3) psp_diag_log("GFX_RENDER", "frame %d: fence before texture submit", ++first_frames); }
+			me_draw_fence();
 #if LINKS_PERF
 			frame_lock_us = psp_diag_time_us();
 #endif
@@ -1372,11 +1377,21 @@ int render_thread(SceSize args, void *argp)
 				sceGuEnable( GU_TEXTURE_2D );
 				sceGuTexMode(gu_data.virt_pixel_mode, 0,0,0);
 
+				/* The ME/CPU draw into a RAM buffer, but the GE samples RAM textures ~8x slower than VRAM.
+				 * Copy it to VRAM sequentially first (cheap), then sample the VRAM copy. */
+				if (gu_data.texbuffer != gu_data.virtbuffer)
+				{
+					sceGuCopyImage(gu_data.virt_pixel_mode, 0, 0, gu_data.virt_sl_pixelpitch, gu_data.virt_height,
+						gu_data.virt_sl_pixelpitch, gu_data.virtbuffer, 0, 0, gu_data.virt_sl_pixelpitch, gu_data.texbuffer);
+					sceGuTexSync();
+					sceGuTexFlush();
+				}
+
 				//q1
 				sceGuTexImage(0,  //mipmaplevel
 					512, 512,  //width, height
 					gu_data.virt_sl_pixelpitch, //buffer width
-					gu_data.virtbuffer);
+					gu_data.texbuffer);
 				//topleft
 				v[0].s = 0;//tex x
 				v[0].t = 0;//tex y
@@ -1399,7 +1414,7 @@ int render_thread(SceSize args, void *argp)
 				sceGuTexImage(0,  //mipmaplevel
 					512, 512,  //width, height
 					gu_data.virt_sl_pixelpitch, //buffer width
-					(virt_pixel_type *)gu_data.virtbuffer + (gu_data.virt_width/2));
+					(virt_pixel_type *)gu_data.texbuffer + (gu_data.virt_width/2));
 				//topleft
 				v[0].s = 0;//tex x
 				v[0].t = 0;//tex y
@@ -1422,7 +1437,7 @@ int render_thread(SceSize args, void *argp)
 				sceGuTexImage(0,  //mipmaplevel
 					512, 512,  //width, height
 					gu_data.virt_sl_pixelpitch, //buffer width
-					(virt_pixel_type *)gu_data.virtbuffer + (gu_data.virt_sl_pixelpitch * (gu_data.virt_height/2)));
+					(virt_pixel_type *)gu_data.texbuffer + (gu_data.virt_sl_pixelpitch * (gu_data.virt_height/2)));
 				//topleft
 				v[0].s = 0;//tex x
 				v[0].t = 0;//tex y
@@ -1445,7 +1460,7 @@ int render_thread(SceSize args, void *argp)
 				sceGuTexImage(0,  //mipmaplevel
 					512, 512,  //width, height
 					gu_data.virt_sl_pixelpitch, //buffer width
-					(virt_pixel_type *)gu_data.virtbuffer + (gu_data.virt_sl_pixelpitch * (gu_data.virt_height/2)) + (gu_data.virt_width/2));
+					(virt_pixel_type *)gu_data.texbuffer + (gu_data.virt_sl_pixelpitch * (gu_data.virt_height/2)) + (gu_data.virt_width/2));
 				//topleft
 				v[0].s = 0;//tex x
 				v[0].t = 0;//tex y
@@ -1522,15 +1537,29 @@ extern "C" void psp_reset_graphic_mode()
 	gu_data.virtframesize = 
 		gu_data.virt_height * gu_data.virt_sl_pixelpitch * gu_data.virt_pixel_size;
 
+	psp_diag_log("GFX_INIT", "reset_graphic_mode first=%d virt=%dx%d pitch=%d px=%d virtframesize=%d guinit=%d",
+		is_first_time, gu_data.virt_width, gu_data.virt_height, gu_data.virt_sl_bytepitch,
+		gu_data.virt_pixel_size, gu_data.virtframesize, gu_data.guinitialized);
 	if (is_first_time)
 	{
 		/* GU Set up code: */
+		psp_diag_log("GFX_INIT", "psp_init begin");
 		psp_init();
+		psp_diag_log("GFX_INIT", "psp_init done; creating gfx sema");
 		if (s_gfxSema < 0) s_gfxSema = sceKernelCreateSema("Links2Gfx", 0, 1, 1, NULL);
-		gu_data.virtbuffer    = (unsigned char*)(CacheMask | (uintptr_t)valloc(gu_data.virtframesize));
+		psp_diag_log("GFX_INIT", "sema=%08X; valloc(%d)", (unsigned)s_gfxSema, gu_data.virtframesize);
+		gu_data.virtbuffer    = (unsigned char*)me_draw_alloc_fb(gu_data.virtframesize);
+		gu_data.texbuffer     = (unsigned char*)(CacheMask | (uintptr_t)valloc(gu_data.virtframesize));
+		if (!gu_data.virtbuffer)	/* no ME: draw straight into the VRAM buffer */
+			gu_data.virtbuffer = gu_data.texbuffer;
+		psp_diag_log("GFX_INIT", "virtbuffer=%p; starting ME draw", (void *)gu_data.virtbuffer);
+		me_draw_start();
+		psp_diag_log("GFX_INIT", "me_draw_start returned");
 		is_first_time = 0;
 	}
+	me_draw_configure(gu_data.virtbuffer, gu_data.virt_sl_bytepitch, gu_data.virt_pixel_size);
 
+	psp_diag_log("GFX_INIT", "ME configured; GU state setup begin");
 	gScreen->StartList();
 	sceGuEnable(GU_BLEND);
 	sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
@@ -1539,7 +1568,7 @@ extern "C" void psp_reset_graphic_mode()
 	sceGuTexImage(0,  //mipmaplevel
 				 512, 512,  //width, height
 				 gu_data.virt_sl_pixelpitch, //buffer width
-				 gu_data.virtbuffer);
+				 gu_data.texbuffer);
 	sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
 	sceGuTexEnvColor(0x0);
 	sceGuTexOffset(0.0f, 0.0f);
@@ -1548,6 +1577,7 @@ extern "C" void psp_reset_graphic_mode()
 	sceGuTexFilter( GU_LINEAR, GU_LINEAR );
 	gScreen->EndList();
 	gu_data.guinitialized = 1;
+	psp_diag_log("GFX_INIT", "reset_graphic_mode done");
 }
 
 static unsigned char *pspgu_init_driver(unsigned char *param, unsigned char *ignore)
@@ -1750,11 +1780,13 @@ static void pspgu_register_bitmap(struct bitmap *bmp)
 
 static void pspgu_unregister_bitmap(struct bitmap *bmp)
 {
+	me_draw_fence();	/* queued blits may still read this bitmap */
 	mem_free(bmp->data);
 }
 
 static void *pspgu_prepare_strip(struct bitmap *bmp, int top, int lines)
 {
+	me_draw_fence();	/* queued blits may still read this bitmap */
 	return ((char *)bmp->data)+bmp->skip*top;
 }
 
@@ -1766,19 +1798,46 @@ static void pspgu_commit_strip(struct bitmap *bmp, int top, int lines)
 
 void pspgu_draw_bitmap(struct graphics_device *dev,struct bitmap* hndl, int x, int y)
 {
-	unsigned char *scr_start;
-
 	CLIP_PREFACE
 
 	PSP_PERF_COUNT(PERF_C_BLIT, 1);
 	PSP_PERF_COUNT(PERF_C_BLIT_PX, xs*ys);
+	me_draw_blit((unsigned)(y*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size), data,
+		(unsigned)(xs*gu_data.virt_pixel_size), (unsigned)ys, (unsigned)hndl->skip);
+	END_GR
+	s_bbDirty = truE;
+}
+
+/* Immediate, synchronous blit for the software mouse cursor: its source buffers are reused at once,
+ * so the ME must not hold references to them. Callers hold the framebuffer lock. */
+static void pspgu_draw_bitmap_direct(struct graphics_device *dev,struct bitmap* hndl, int x, int y)
+{
+	unsigned char *scr_start;
+	int xs=hndl->x,ys=hndl->y;
+	char *data=(char*)hndl->data;
+
+	TEST_INACTIVITY
+	if (x>=dev->clip.x2||x+xs<=dev->clip.x1) return;
+	if (y>=dev->clip.y2||y+ys<=dev->clip.y1) return;
+	if (x+xs>dev->clip.x2) xs=dev->clip.x2-x;
+	if (y+ys>dev->clip.y2) ys=dev->clip.y2-y;
+	if (dev->clip.x1-x>0){
+		xs-=(dev->clip.x1-x);
+		data+=gu_data.virt_pixel_size*(dev->clip.x1-x);
+		x=dev->clip.x1;
+	}
+	if (dev->clip.y1-y>0){
+		ys-=(dev->clip.y1-y);
+		data+=hndl->skip*(dev->clip.y1-y);
+		y=dev->clip.y1;
+	}
+	me_draw_fence();
 	scr_start=(unsigned char*)(gu_data.virtbuffer+y*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size);
 	for(;ys;ys--){
 		memcpy(scr_start,data,xs*gu_data.virt_pixel_size);
 		data+=hndl->skip;
 		scr_start+=gu_data.virt_sl_bytepitch;
 	}
-	END_GR
 	s_bbDirty = truE;
 }
 
@@ -1802,48 +1861,37 @@ static void pspgu_draw_bitmaps(struct graphics_device *dev, struct bitmap **hndl
 
 static void pspgu_fill_area(struct graphics_device *dev, int left, int top, int right, int bottom, long color)
 {
-	unsigned char *dest;
-	int y;
 
 	FILL_CLIP_PREFACE
 
 	PSP_PERF_COUNT(PERF_C_FILL, 1);
 	PSP_PERF_COUNT(PERF_C_FILL_PX, (right-left)*(bottom-top));
-	dest=gu_data.virtbuffer+top*gu_data.virt_sl_bytepitch+left*gu_data.virt_pixel_size;
-	for (y=bottom-top;y;y--){
-		pixel_set(dest,(right-left)*gu_data.virt_pixel_size,&color);
-		dest+=gu_data.virt_sl_bytepitch;
-	}
+	me_draw_fill((unsigned)(top*gu_data.virt_sl_bytepitch+left*gu_data.virt_pixel_size),
+		(unsigned)((right-left)*gu_data.virt_pixel_size), (unsigned)(bottom-top), (unsigned)color);
 	END_GR
 	s_bbDirty = truE;
 }
 
 static void pspgu_draw_hline(struct graphics_device *dev, int left, int y, int right, long color)
 {
-	unsigned char *dest;
 	HLINE_CLIP_PREFACE
 
 	PSP_PERF_COUNT(PERF_C_FILL, 1);
 	PSP_PERF_COUNT(PERF_C_FILL_PX, right-left);
-	dest=gu_data.virtbuffer+y*gu_data.virt_sl_bytepitch+left*gu_data.virt_pixel_size;
-	pixel_set(dest,(right-left)*gu_data.virt_pixel_size,&color);
+	me_draw_fill((unsigned)(y*gu_data.virt_sl_bytepitch+left*gu_data.virt_pixel_size),
+		(unsigned)((right-left)*gu_data.virt_pixel_size), 1u, (unsigned)color);
 	END_GR
 	s_bbDirty = truE;
 }
 
 static void pspgu_draw_vline(struct graphics_device *dev, int x, int top, int bottom, long color)
 {
-	unsigned char *dest;
-	int y;
 	VLINE_CLIP_PREFACE
 
 	PSP_PERF_COUNT(PERF_C_FILL, 1);
 	PSP_PERF_COUNT(PERF_C_FILL_PX, bottom-top);
-	dest=gu_data.virtbuffer+top*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size;
-	for (y=(bottom-top);y;y--){
-		memcpy(dest,&color,gu_data.virt_pixel_size);
-		dest+=gu_data.virt_sl_bytepitch;
-	}
+	me_draw_fill((unsigned)(top*gu_data.virt_sl_bytepitch+x*gu_data.virt_pixel_size),
+		(unsigned)gu_data.virt_pixel_size, (unsigned)(bottom-top), (unsigned)color);
 	END_GR
 	s_bbDirty = truE;
 }
@@ -1855,6 +1903,7 @@ static int pspgu_hscroll(struct graphics_device *dev, struct rect_set **ignore, 
 	int len;
 	HSCROLL_CLIP_PREFACE
 
+	me_draw_fence();	/* scrolling reads the framebuffer */
 	PSP_PERF_COUNT(PERF_C_SCROLL, 1);
 	PSP_PERF_COUNT(PERF_C_SCROLL_PX, (dev->clip.x2-dev->clip.x1)*(dev->clip.y2-dev->clip.y1));
 	ignore=NULL;
@@ -1890,6 +1939,7 @@ static int pspgu_vscroll(struct graphics_device *dev, struct rect_set **ignore, 
 
 	VSCROLL_CLIP_PREFACE
 
+	me_draw_fence();	/* scrolling reads the framebuffer */
 	PSP_PERF_COUNT(PERF_C_SCROLL, 1);
 	PSP_PERF_COUNT(PERF_C_SCROLL_PX, (dev->clip.x2-dev->clip.x1)*(dev->clip.y2-dev->clip.y1));
 	ignore=NULL;

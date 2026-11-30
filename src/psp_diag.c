@@ -176,7 +176,8 @@ static int diag_tag_forces_flush(const char *tag)
     return tag && (!strcmp(tag, "ERR") || !strcmp(tag, "ERROR") ||
         !strcmp(tag, "FATAL") || !strcmp(tag, "BOOT") || !strcmp(tag, "LOG") ||
         !strcmp(tag, "THREAD") || !strcmp(tag, "TLS_WORKER") || !strcmp(tag, "TLS_STACK") ||
-        !strcmp(tag, "SESSION") || !strcmp(tag, "MEMORY"));
+        !strcmp(tag, "SESSION") || !strcmp(tag, "MEMORY") ||
+        !strcmp(tag, "GFX_INIT") || !strcmp(tag, "GFX_RENDER") || !strcmp(tag, "ME_DRAW"));
 }
 
 static void diag_raw_write(const char *data, int length)
