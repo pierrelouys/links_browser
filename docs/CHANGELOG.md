@@ -3,7 +3,7 @@
 Newest first. One sentence per version; the version is the timestamp in the release zip name.
 
 
-## 20261201_124756
+## 20261201_125426
 
 Merged the NetFront-style interface rewrite into the current main: native tool bar, pop-up menus, Bookmarks, History, Settings and Help screens replace the first-pass UI, Circle stops loading on the page (Enter in menus), Square tap is Back in menus, Square + analog or D-pad scrolls, and PSP_LARGE_MEMORY requests the extended memory partition for PSP-2000 and later, on top of the 20261130_055900 network, TLS and renderer work.
 

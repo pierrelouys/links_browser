@@ -28,9 +28,6 @@ help screen; Links-specific extras are listed after it.
 | L + Cross | Toggle zoom |
 | Select + Square | Reset cookies |
 
-There are no tabs in Links, so the Tab entries of the NetFront menus are
-shown greyed out.
-
 ## Tool bar
 
 Left / Right move between the icons, Up goes to the address row, Cross or Circle

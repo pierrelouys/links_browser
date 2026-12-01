@@ -1037,14 +1037,10 @@ static void nf_pop_build(int kind)
 			https = nf_is_https(u);
 			if (u) mem_free(u);
 			nf_pop_add("Address Entry", A_ADDR, 1);
-			nf_pop_add("Open Link in Different Tab", A_NONE, 0);
-			nf_pop_add("Next Tab", A_NONE, 0);
-			nf_pop_add("Previous Tab", A_NONE, 0);
 			nf_pop_add("Save Link Target", A_SAVE_LINK, is_link);
 			nf_pop_add("Save Image", A_SAVE_IMG, has_img);
 			nf_pop_add("Page Information", A_PAGEINFO, 1);
 			nf_pop_add("Display Certificate", A_CERT, https);
-			nf_pop_add("Close Page", A_NONE, 0);
 			nf_pop_add("Close Internet Browser", A_CLOSEBR, 1);
 			break;
 		case K_VIEW:
