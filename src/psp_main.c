@@ -31,6 +31,30 @@ extern int psp_tls_worker_init(void);
 extern void psp_tls_worker_shutdown(void);
 #endif
 
+/* Build name: the date this file was compiled, as YYYY-MM-DD (from __DATE__,
+ * which the compiler formats as "Mmm dd yyyy" with a space-padded day). */
+static const char *links2_build_name(void)
+{
+    static char name[12];
+    static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const char *d = __DATE__;
+    int month = 0, i;
+
+    for (i = 0; i < 12; i++) {
+        if (d[0] == months[i * 3] && d[1] == months[i * 3 + 1] && d[2] == months[i * 3 + 2]) {
+            month = i + 1;
+            break;
+        }
+    }
+    name[0] = d[7]; name[1] = d[8]; name[2] = d[9]; name[3] = d[10];
+    name[4] = '-';
+    name[5] = (char)('0' + month / 10); name[6] = (char)('0' + month % 10);
+    name[7] = '-';
+    name[8] = d[4] == ' ' ? '0' : d[4]; name[9] = d[5];
+    name[10] = '\0';
+    return name;
+}
+
 /* Register a dedicated callback thread so the PSP HOME/Exit Game dialog is
  * available while Links is running.  Selecting "Yes" in that dialog invokes
  * the callback below; cancelling the dialog leaves Links running normally. */
@@ -113,7 +137,7 @@ int main(int argc, char *argv[])
     /* Keep the PSP debug screen available for the startup/network progress
      * messages.  Structured diagnostics still go to links2.log directly. */
     pspDebugScreenPrintf("Links2 PSP\nInitializing TLS...\n");
-    psp_diag_log("BOOT", "build=2026-11-17-084753-base-074152-later-network-diagnostics entry argc=%d", argc);
+    psp_diag_log("BOOT", "build=%s entry argc=%d", links2_build_name(), argc);
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 

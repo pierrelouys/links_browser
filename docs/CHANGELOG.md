@@ -3,6 +3,22 @@
 Newest first. One sentence per version; the version is the timestamp in the release zip name.
 
 
+## 20261201_131031
+
+The firmware icons now keep their palette indices and are blended with one colour conversion per palette entry instead of per pixel, and every icon the tool bar and button hints use is built once at start-up instead of on first use.
+
+## 20261201_130522
+
+The build name reported at start-up is now simply the date the program was compiled (YYYY-MM-DD) instead of a hardcoded stale string.
+
+## 20261201_132945
+
+Fixed the firmware icons being written with the wrong pixel size (three bytes per pixel instead of the display's two), which scrambled the tool bar and overran the icon buffers.
+
+## 20261201_131548
+
+The tool bar icons and button symbols are now loaded at start-up from the firmware's own flash0:/vsh/resource/htmlviewer.res (decoded in memory, nothing bundled) instead of the hand-drawn ones, with the old pixel icons kept as a fallback when that file cannot be read.
+
 ## 20261201_125426
 
 Merged the NetFront-style interface rewrite into the current main: native tool bar, pop-up menus, Bookmarks, History, Settings and Help screens replace the first-pass UI, Circle stops loading on the page (Enter in menus), Square tap is Back in menus, Square + analog or D-pad scrolls, and PSP_LARGE_MEMORY requests the extended memory partition for PSP-2000 and later, on top of the 20261130_055900 network, TLS and renderer work.

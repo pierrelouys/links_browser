@@ -15,6 +15,8 @@
 
 #include "links.h"
 #include "psp_nf_ui.h"
+#include "psp_nf_icons.h"
+#include "psp.h"
 
 #if defined(PSP) && defined(G)
 
@@ -101,9 +103,12 @@ static void nf_mkstyle(int id, int fg, int bg, int size)
 	nf_st[id] = g_get_style(fg, bg, size, G_BFU_DEFAULT_FONT, 0);
 }
 
+static void nf_icons_warm(void);
+
 void psp_nf_init(void)
 {
 	nf_colors_done = 0;
+	psp_nf_icons_load();
 	nf_mkstyle(ST_TITLE, 0xffffff, nf_rgb[C_BAR], NF_FONT);
 	nf_mkstyle(ST_STATUS, 0xeef1f5, nf_rgb[C_BOT], NF_FONT_SMALL);
 	nf_mkstyle(ST_PILL, nf_rgb[C_INK], nf_rgb[C_PILL], NF_FONT);
@@ -120,12 +125,17 @@ void psp_nf_init(void)
 	nf_mkstyle(ST_HELPT, 0xffffff, nf_rgb[C_BAR], 14);
 	nf_mkstyle(ST_MSG, 0xffffff, nf_rgb[C_MSG], NF_FONT);
 	nf_mkstyle(ST_MSG_SEL, nf_rgb[C_INK], 0xf0f2f6, NF_FONT);
+	nf_icons_warm();
 }
+
+static void nf_icons_forget(void);
 
 void psp_nf_shutdown(void)
 {
 	int i;
 	for (i = 0; i < ST_N; i++) if (nf_st[i]) g_free_style(nf_st[i]), nf_st[i] = NULL;
+	nf_icons_forget();
+	psp_nf_icons_free();
 	nf_colors_done = 0;
 }
 
@@ -243,6 +253,105 @@ static void nf_draw_glyph(struct graphics_device *dev, const char *const *rows,
 			i = k;
 		}
 	}
+}
+
+/* ------------------------------------------------------------------ */
+/* firmware icons: blended once over the bar colour into native bitmaps */
+
+#define NF_ICON_CACHE 128
+static struct {
+	short slot, bg;
+	struct bitmap bm;
+} nf_icache[NF_ICON_CACHE];
+static int nf_icache_n = 0;
+
+static void nf_icons_forget(void)
+{
+	int i;
+	for (i = 0; i < nf_icache_n; i++) mem_free(nf_icache[i].bm.data);
+	nf_icache_n = 0;
+}
+
+/* Returns the cache index of icon `slot` blended over colour C_* `bg`,
+ * building it first when needed; -1 when the icon is not available.  Each
+ * palette entry is blended and converted to the native pixel format at most
+ * once (on first use), so a 32x32 icon costs a handful of colour conversions
+ * plus table lookups instead of one conversion per pixel. */
+static int nf_icon_build(int slot, int bg)
+{
+	const struct nf_pix *px = psp_nf_icons_get(slot);
+	struct bitmap *bm;
+	unsigned long tab[256];
+	unsigned char have[256];
+	int xx, yy, ps, i, br, bgc, bb;
+	if (!px) return -1;
+	for (i = 0; i < nf_icache_n; i++)
+		if (nf_icache[i].slot == slot && nf_icache[i].bg == bg) return i;
+	if (nf_icache_n >= NF_ICON_CACHE) return -1;
+	bm = &nf_icache[nf_icache_n].bm;
+	br = (nf_rgb[bg] >> 16) & 255; bgc = (nf_rgb[bg] >> 8) & 255; bb = nf_rgb[bg] & 255;
+	bm->x = px->w;
+	bm->y = px->h;
+	if (drv->get_empty_bitmap(bm)) return -1;
+	ps = PSPVIRT_PIXELSIZE;	/* bytes per pixel of get_empty_bitmap's buffer (depth & 7 is not that) */
+	memset(have, 0, sizeof have);
+	for (yy = 0; yy < px->h; yy++) {
+		unsigned char *row = (unsigned char *)bm->data + (size_t)yy * bm->skip;
+		const unsigned char *src = px->idx + (size_t)yy * px->w;
+		for (xx = 0; xx < px->w; xx++) {
+			int k = src[xx];
+			if (!have[k]) {
+				const unsigned char *c = px->pal + k * 4;
+				int a = c[3];
+				int r = (c[0] * a + br * (255 - a) + 127) / 255;
+				int g = (c[1] * a + bgc * (255 - a) + 127) / 255;
+				int b = (c[2] * a + bb * (255 - a) + 127) / 255;
+				tab[k] = (unsigned long)dip_get_color_sRGB((r << 16) | (g << 8) | b);
+				have[k] = 1;
+			}
+			memcpy(row + xx * ps, &tab[k], ps);
+		}
+	}
+	drv->register_bitmap(bm);
+	nf_icache[nf_icache_n].slot = (short)slot;
+	nf_icache[nf_icache_n].bg = (short)bg;
+	return nf_icache_n++;
+}
+
+/* Draws icon `slot` with its top left at x, y over colour C_* `bg`.
+ * Returns 0 when the icon is not available (caller draws its own). */
+static int nf_icon_draw(struct graphics_device *dev, int slot, int x, int y, int bg)
+{
+	int i = nf_icon_build(slot, bg);
+	if (i < 0) return 0;
+	drv->draw_bitmap(dev, &nf_icache[i].bm, x, y);
+	return 1;
+}
+
+/* Builds every icon / background pair the tool bar and the button hints use
+ * while the browser starts, so nothing is converted while the user is already
+ * moving around the UI. */
+static void nf_icons_warm(void)
+{
+	static const unsigned char plain[] = { NI_FILE, NI_BACK, NI_FWD, NI_RELOAD, NI_STOP, NI_HOME,
+		NI_FAV, NI_HIST, NI_SEARCH, NI_VIEW, NI_TOOLS, NI_HELP };
+	static const unsigned char focus[] = { NI_FILE_F, NI_BACK_F, NI_FWD_F, NI_RELOAD_F, NI_STOP_F,
+		NI_HOME_F, NI_FAV_F, NI_HIST_F, NI_SEARCH_F, NI_VIEW_F, NI_TOOLS_F };
+	static const unsigned char dim[] = { NI_BACK_D, NI_BACK_FD, NI_FWD_D, NI_FWD_FD, NI_FAV_D, NI_FAV_FD,
+		NI_HIST_D, NI_HIST_FD, NI_SEARCH_D, NI_SEARCH_FD, NI_HELP_D };
+	static const unsigned char hint[] = { NI_B_CROSS, NI_B_CIRCLE, NI_B_SQUARE, NI_B_TRIANGLE };
+	unsigned i;
+	if (!psp_nf_icons_get(NI_BACK)) return;
+	for (i = 0; i < sizeof plain; i++) nf_icon_build(plain[i], C_BOT);
+	for (i = 0; i < sizeof focus; i++) nf_icon_build(focus[i], C_BAR_LO);
+	for (i = 0; i < sizeof dim; i++) nf_icon_build(dim[i], C_DARK2);
+	for (i = 0; i < sizeof hint; i++) nf_icon_build(hint[i], C_DARK);
+}
+
+static int nf_icon_w(int slot)
+{
+	const struct nf_pix *px = psp_nf_icons_get(slot);
+	return px ? px->w : 0;
 }
 
 static void nf_disc(struct graphics_device *dev, int cx, int cy, int r, long col)
@@ -743,6 +852,31 @@ static void nf_draw_icon(struct graphics_device *dev, int i, int cx, int cy, int
 {
 	long c1, c2;
 	const char *const *g = NULL;
+	{
+		int s = -1, glow = 1;
+		int f = foc && !dim, d = !en;
+		switch (i) {
+			case NF_FILE: s = f ? NI_FILE_F : NI_FILE; break;
+			case NF_BACK: s = d ? (f ? NI_BACK_FD : NI_BACK_D) : (f ? NI_BACK_F : NI_BACK); break;
+			case NF_FWD: s = d ? (f ? NI_FWD_FD : NI_FWD_D) : (f ? NI_FWD_F : NI_FWD); break;
+			case NF_RELOAD:
+				if (loading) s = f ? NI_STOP_F : NI_STOP;
+				else s = f ? NI_RELOAD_F : NI_RELOAD;
+				break;
+			case NF_HOME: s = f ? NI_HOME_F : NI_HOME; break;
+			case NF_FAV: s = d ? (f ? NI_FAV_FD : NI_FAV_D) : (f ? NI_FAV_F : NI_FAV); break;
+			case NF_HIST: s = d ? (f ? NI_HIST_FD : NI_HIST_D) : (f ? NI_HIST_F : NI_HIST); break;
+			case NF_SEARCH: s = d ? (f ? NI_SEARCH_FD : NI_SEARCH_D) : (f ? NI_SEARCH_F : NI_SEARCH); break;
+			case NF_VIEW: s = f ? NI_VIEW_F : NI_VIEW; break;
+			case NF_TOOLS: s = f ? NI_TOOLS_F : NI_TOOLS; break;
+			case NF_HELP: s = d ? NI_HELP_D : NI_HELP; glow = 0; break;
+		}
+		if (s >= 0 && psp_nf_icons_get(s)) {
+			int w = nf_icon_w(s), h = psp_nf_icons_get(s)->h;
+			if (f && !glow) nf_round_rect(dev, cx - 16, cy - 16, cx + 16, cy + 16, nf_dc[C_BAR_LO]);
+			if (nf_icon_draw(dev, s, cx - w / 2, cy - h / 2, dim ? C_DARK2 : (f && !glow ? C_BAR_LO : C_BOT))) return;
+		}
+	}
 	if (dim) c1 = nf_dc[C_ICON_DIS];
 	else if (!en) c1 = nf_dc[C_ICON_DIS];
 	else c1 = nf_dc[foc ? C_ICON_FOC : C_ICON];
@@ -1220,6 +1354,13 @@ static void nf_pop_open(int kind)
 
 static void nf_hint(struct graphics_device *dev, int x, int cy, const char *const *g, const char *label)
 {
+	int slot = g == nf_g_cross ? NI_B_CROSS : g == nf_g_circle ? NI_B_CIRCLE :
+		   g == nf_g_sq ? NI_B_SQUARE : g == nf_g_tri ? NI_B_TRIANGLE : -1;
+	int w = slot >= 0 ? nf_icon_w(slot) : 0;
+	if (w && nf_icon_draw(dev, slot, x, cy - psp_nf_icons_get(slot)->h / 2, C_DARK)) {
+		nf_text_row(dev, ST_DARK, x + w + 4, cy - 8, 16, x + 120, S(label));
+		return;
+	}
 	nf_draw_glyph(dev, g, 9, 9, x, cy - 4, 1, nf_dc[C_WHITE], nf_dc[C_WHITE]);
 	nf_text_row(dev, ST_DARK, x + 13, cy - 8, 16, x + 120, S(label));
 }
