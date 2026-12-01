@@ -3,6 +3,10 @@
 Newest first. One sentence per version; the version is the timestamp in the release zip name.
 
 
+## 20261201_124756
+
+Merged the NetFront-style interface rewrite into the current main: native tool bar, pop-up menus, Bookmarks, History, Settings and Help screens replace the first-pass UI, Circle stops loading on the page (Enter in menus), Square tap is Back in menus, Square + analog or D-pad scrolls, and PSP_LARGE_MEMORY requests the extended memory partition for PSP-2000 and later, on top of the 20261130_055900 network, TLS and renderer work.
+
 ## 20261130_055900
 
 Doubled the persistent TLS worker thread's stack from 48 KiB to 96 KiB (wolfSSL is built without small-stack mode, so a handshake with a long RSA/ECC chain may need most of 48 KiB, and a stack overflow would silently corrupt neighbouring memory) and added a stack high-water measurement: the worker paints its unused stack at startup and writes a `TLS_STACK` line after any handshake that raises the peak by 1 KiB or more, or an `OVERFLOW` line if the painted area is reached; built on 20261130_054542.

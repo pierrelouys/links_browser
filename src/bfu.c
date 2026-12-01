@@ -139,9 +139,9 @@ void init_bfu(void)
 	bfu_fg_color = dip_get_color_sRGB(G_BFU_FG_COLOR);
 	bfu_style_wb = g_get_style(G_BFU_BG_COLOR, G_BFU_FG_COLOR, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
 #ifdef PSP
-	bfu_sel_color = dip_get_color_sRGB(0x2f78e8);
-	bfu_style_sel = g_get_style(0xffffff, 0x2f78e8, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
-	bfu_style_wb_b = g_get_style(0xffffff, 0x2f78e8, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
+	bfu_sel_color = dip_get_color_sRGB(0xe8ebef);
+	bfu_style_sel = g_get_style(0x20252d, 0xe8ebef, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
+	bfu_style_wb_b = g_get_style(0x20252d, 0xe8ebef, G_BFU_FONT_SIZE, G_BFU_DEFAULT_FONT, 0);
 	psp_nf_init();
 #else
 	bfu_sel_color = bfu_fg_color;

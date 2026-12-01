@@ -71,6 +71,9 @@ static volatile int s_bbDirty = falsE;
 static volatile int s_Zoom = falsE;
 
 extern "C" int psp_nf_page_has_focus(void);
+#define PSP_HPAGE_PX 240
+#define PSP_KEY_HSCROLL_L 0x7001
+#define PSP_KEY_HSCROLL_R 0x7002
 /* Toggled from the NetFront-style Screen menu. */
 extern "C" void psp_toggle_zoom(void);
 static volatile int g_render_thread_running = 0;
@@ -766,12 +769,9 @@ void pspInputThread(void *)
 	static unsigned long dpad_next_us = 0;
 	static float scroll_acc_x = 0.0f, scroll_acc_y = 0.0f;
 	static int square_scrolled = 0;
-	/* NetFront-style button state: how the current Cross press was routed
-	 * (0 none, 1 left mouse, 2 right mouse, 3 Enter key), and whether L / R
-	 * were used as modifiers during the press (so they do not also act as a
-	 * plain Back / Forward tap). */
-	static int cross_route = 0;
-	static int l_used = 0, r_used = 0;
+	static int cross_route = 0;	/* 0 none, 1 left click, 2 right click, 3 Enter */
+	static int l_used = 0;		/* L was used as a pan modifier */
+	int modal;
 	static unsigned long last_scroll_us = 0;
 	int square_scroll_mode;
 	int deltax = 0, deltay = 0;
@@ -942,6 +942,7 @@ void pspInputThread(void *)
 				previous_lx = pad.Lx;
 				previous_ly = pad.Ly;
 			}
+			modal = !psp_nf_page_has_focus();
 			square_scroll_mode = (pad.Buttons & PSP_CTRL_SQUARE) && !(pad.Buttons & PSP_CTRL_SELECT);
 			if (square_scroll_mode)
 			{
@@ -988,6 +989,7 @@ void pspInputThread(void *)
 			else if (pad.Buttons & PSP_CTRL_LTRIGGER)
 			{
 				int old_row_offset = s_BbRowOffset;
+				if (analog_active) l_used = 1;
 				int old_col_offset = s_BbColOffset;
 				s_BbRowOffset += deltay;
 				s_BbColOffset += deltax;
@@ -1026,11 +1028,11 @@ void pspInputThread(void *)
 			{
 				int before_move_x = mouse_x, before_move_y = mouse_y;
 				fl	= B_MOVE;
-				if (pad.Buttons & PSP_CTRL_CROSS)
+				if ((pad.Buttons & PSP_CTRL_CROSS) && cross_route == 1)
 				{
 					fl = B_DRAG | B_LEFT;
 				}
-				else if ((pad.Buttons & PSP_CTRL_RTRIGGER) && cross_route == 2)
+				else if ((pad.Buttons & PSP_CTRL_CROSS) && cross_route == 2)
 				{
 					fl = B_DRAG | B_RIGHT;
 				}
@@ -1073,52 +1075,74 @@ void pspInputThread(void *)
 				 * does not require mashing the button. */
 				int m = (int)(pad.Buttons & 0xFFFF);
 				int rt = m & PSP_CTRL_RTRIGGER;
-				int dir = m & ~PSP_CTRL_RTRIGGER;
+				int sq = m & PSP_CTRL_SQUARE;
+				int dir = m & ~(PSP_CTRL_RTRIGGER | PSP_CTRL_SQUARE | PSP_CTRL_LTRIGGER);
 				int key = 0;
-				/* In menus, dialogs and the tool box the D-pad moves the
-				 * selection; on the page it scrolls. */
-				int modal = !psp_nf_page_has_focus();
-				if (dir == PSP_CTRL_UP) key = (rt && !modal) ? KBD_PAGE_UP : KBD_UP;
-				else if (dir == PSP_CTRL_DOWN) key = (rt && !modal) ? KBD_PAGE_DOWN : KBD_DOWN;
-				else if (dir == PSP_CTRL_LEFT) key = (rt || modal) ? KBD_LEFT : '[';
-				else if (dir == PSP_CTRL_RIGHT) key = (rt || modal) ? KBD_RIGHT : ']';
-				if (key && rt) r_used = 1;
+				if (modal) {
+					/* menus, tool bar and dialogs: plain cursor keys */
+					if (dir == PSP_CTRL_UP) key = KBD_UP;
+					else if (dir == PSP_CTRL_DOWN) key = KBD_DOWN;
+					else if (dir == PSP_CTRL_LEFT) key = KBD_LEFT;
+					else if (dir == PSP_CTRL_RIGHT) key = KBD_RIGHT;
+				} else if (sq) {
+					/* Square + D-pad: scroll by pages (NetFront) */
+					if (dir == PSP_CTRL_UP) key = KBD_PAGE_UP;
+					else if (dir == PSP_CTRL_DOWN) key = KBD_PAGE_DOWN;
+					else if (dir == PSP_CTRL_LEFT) key = PSP_KEY_HSCROLL_L;
+					else if (dir == PSP_CTRL_RIGHT) key = PSP_KEY_HSCROLL_R;
+					if (key) square_scrolled = 1;
+				} else {
+					if (dir == PSP_CTRL_UP) key = rt ? KBD_PAGE_UP : KBD_UP;
+					else if (dir == PSP_CTRL_DOWN) key = rt ? KBD_PAGE_DOWN : KBD_DOWN;
+					else if (dir == PSP_CTRL_LEFT) key = rt ? KBD_LEFT : '[';
+					else if (dir == PSP_CTRL_RIGHT) key = rt ? KBD_RIGHT : ']';
+				}
+#define PSP_DPAD_SEND(k) do { \
+					if ((k) == PSP_KEY_HSCROLL_L) psp_scroll_page(-PSP_HPAGE_PX, 0); \
+					else if ((k) == PSP_KEY_HSCROLL_R) psp_scroll_page(PSP_HPAGE_PX, 0); \
+					else if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, (k), 0); \
+				} while (0)
 				if (!key) {
 					dpad_key = 0;
 				} else if (key != dpad_key) {
 					dpad_key = key;
 					dpad_next_us = sample_now_us + PSP_DPAD_DELAY_US;
-					if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, key, 0);
+					PSP_DPAD_SEND(key);
 				} else if ((long)(sample_now_us - dpad_next_us) >= 0) {
 					dpad_next_us = sample_now_us + PSP_DPAD_REPEAT_US;
-					if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, key, 0);
+					PSP_DPAD_SEND(key);
 				}
+#undef PSP_DPAD_SEND
 			}
 
 			if (latch.uiMake)
 			{
 				// Button Pressed
 				oldButtonMask = latch.uiPress;
+				cross_route = 0;
 				if (oldButtonMask & PSP_CTRL_CROSS)
 				{
-					if (!psp_nf_page_has_focus())
+					if (modal)
 					{
-						/* Cross confirms in menus, dialogs and the tool box. */
+						/* Cross = Enter in menus, the tool bar and dialogs */
 						cross_route = 3;
 						if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_ENTER, 0);
 					}
+					else if (oldButtonMask & PSP_CTRL_LTRIGGER)
+					{
+						/* L + Cross is the zoom toggle, not a click */
+					}
 					else if (oldButtonMask & PSP_CTRL_RTRIGGER)
 					{
-						/* R + Cross: right click (Links link menu). */
+						/* R + Cross: right mouse button (link menu) */
 						cross_route = 2;
-						r_used = 1;
-						fl	= B_DOWN | B_RIGHT;
+						fl = B_DOWN | B_RIGHT;
 						if (current_virtual_device) current_virtual_device->mouse_handler(current_virtual_device, mouse_x, mouse_y, fl);
 					}
 					else
 					{
 						cross_route = 1;
-						fl	= B_DOWN | B_LEFT;
+						fl = B_DOWN | B_LEFT;
 						if (current_virtual_device) current_virtual_device->mouse_handler(current_virtual_device, mouse_x, mouse_y, fl);
 					}
 				}
@@ -1132,61 +1156,56 @@ void pspInputThread(void *)
 				}
 				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_SELECT))
 				{
-					/* Address bar (NetFront). */
-					if (current_virtual_device && psp_nf_page_has_focus())
+					/* Select: address entry */
+					if (!modal && current_virtual_device)
 						current_virtual_device->keyboard_handler(current_virtual_device, KBD_F6, fl);
 				}
 				/* D-pad directions are handled on press with hold-to-repeat (see above). */
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_CROSS))
+				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_CROSS))
+				{
+					if (cross_route == 1)
 					{
-						if (cross_route == 1)
-						{
-							fl	= B_UP | B_LEFT;
-							if (current_virtual_device) current_virtual_device->mouse_handler(current_virtual_device, mouse_x, mouse_y, fl);
-						}
-						cross_route = 0;
+						fl = B_UP | B_LEFT;
+						if (current_virtual_device) current_virtual_device->mouse_handler(current_virtual_device, mouse_x, mouse_y, fl);
 					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_RTRIGGER | PSP_CTRL_CROSS))
+					cross_route = 0;
+				}
+				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_RTRIGGER | PSP_CTRL_CROSS))
+				{
+					if (cross_route == 2)
 					{
-						if (cross_route == 2)
-						{
-							fl	= B_UP | B_RIGHT;
-							if (current_virtual_device) current_virtual_device->mouse_handler(current_virtual_device, mouse_x, mouse_y, fl);
-						}
-						cross_route = 0;
+						fl = B_UP | B_RIGHT;
+						if (current_virtual_device) current_virtual_device->mouse_handler(current_virtual_device, mouse_x, mouse_y, fl);
 					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_SQUARE))
-					{
-						/* Square doubles as the scroll modifier: only a plain tap acts.
-						 * Page: full screen on/off.  Menus and dialogs: cancel. */
-						if (!square_scrolled && current_virtual_device)
-							current_virtual_device->keyboard_handler(current_virtual_device,
-								psp_nf_page_has_focus() ? KBD_F8 : KBD_ESC, fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_TRIANGLE))
-					{
-						/* Tool box on the page; closes menus and dialogs. */
-						if (current_virtual_device)
-							current_virtual_device->keyboard_handler(current_virtual_device,
-								psp_nf_page_has_focus() ? KBD_F9 : KBD_ESC, fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_CIRCLE))
-					{
-						/* Page: stop loading, else back.  Menus and dialogs: cancel. */
-						if (current_virtual_device)
-							current_virtual_device->keyboard_handler(current_virtual_device,
-								psp_nf_page_has_focus() ? KBD_F5 : KBD_ESC, fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_LTRIGGER))
-					{
-						if (!l_used && current_virtual_device && psp_nf_page_has_focus())
-							current_virtual_device->keyboard_handler(current_virtual_device, KBD_F4, fl);
-					}
-					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_RTRIGGER))
-					{
-						if (!r_used && current_virtual_device && psp_nf_page_has_focus())
-							current_virtual_device->keyboard_handler(current_virtual_device, KBD_F7, fl);
-					}
+					cross_route = 0;
+				}
+				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_SQUARE))
+				{
+					/* Square doubles as the scroll modifier: only a plain tap is Escape
+					 * (Back in the tool bar, menus and lists). */
+					if (!square_scrolled && modal && current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_ESC, fl);
+				}
+				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_TRIANGLE))
+				{
+					/* Triangle: display menu (tool bar); Options inside lists */
+					if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_F9, fl);
+				}
+				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_CIRCLE))
+				{
+					/* Circle: stop the connection / loading on the page (psp_nf_handle_key
+					 * turns ESC into a stop); Enter / activate inside menus and lists */
+					if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, modal ? KBD_ENTER : KBD_ESC, fl);
+				}
+				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_LTRIGGER))
+				{
+					/* L tap: back (not after panning the zoomed view) */
+					if (!l_used && !modal && current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_F4, fl);
+				}
+				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_RTRIGGER))
+				{
+					/* R tap: forward */
+					if (!modal && current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_F7, fl);
+				}
 					else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_START))
 					{
 						if (!danzeff_isinitialized())
@@ -1232,7 +1251,6 @@ void pspInputThread(void *)
 				oldButtonMask = 0;
 			}
 			if (!(pad.Buttons & PSP_CTRL_LTRIGGER)) l_used = 0;
-			if (!(pad.Buttons & PSP_CTRL_RTRIGGER)) r_used = 0;
 			if (!(pad.Buttons & PSP_CTRL_SQUARE)) {
 				square_scrolled = 0;
 				scroll_acc_x = scroll_acc_y = 0.0f;

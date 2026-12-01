@@ -6,7 +6,7 @@ only the browser and its PSP support code.
 ## Project contents
 
 - Standalone `EBOOT.PBP` target using the native PSP GU renderer.
-- NetFront-style interface (title/status bars, Triangle tool box) and button layout; see `docs/CONTROLS.md`.
+- NetFront-style interface and button layout (see `docs/CONTROLS.md`).
 - Danzeff on-screen keyboard.
 - No SDL sources or SDL link dependencies.
 - PSP infrastructure networking bootstrap using the system common/INET modules.
