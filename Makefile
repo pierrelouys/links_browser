@@ -18,7 +18,9 @@ PSP_LARGE_MEMORY = 1
 
 PSPSDK = $(shell psp-config --pspsdk-path)
 
-INCDIR = third_party/build/wolfssl/include src src/psp src/psp/danzeff src/psp/screen src/psp/vram
+INCDIR = third_party/kirk-rng third_party/build/wolfssl/include src src/psp src/psp/danzeff src/psp/screen src/psp/vram
+KIRK_DIR = third_party/kirk-rng
+KIRK_BUILD = $(KIRK_DIR)/build
 TLS_VERSION = 5.9.4-stable
 TLS_BUILD = third_party/build/wolfssl
 
@@ -47,7 +49,7 @@ LINKS_OBJS = \
  src/regexp.o src/sched.o src/select.o src/session.o src/smb.o src/svgalib.o src/terminal.o src/tiff.o \
  src/types.o src/url.o src/view.o src/view_gr.o src/win32.o src/x.o src/xbm.o
 
-PSP_OBJS = src/psp_main.o src/psp.o src/psp_network.o src/psp_utility.o src/psp_diag.o src/psp_perf.o src/psp_tls.o src/psp_memory.o src/psp_oom.o src/psp_nf_ui.o src/psp_nf_icons.o src/psp_me_draw.o src/psp/pspgu.o \
+PSP_OBJS = src/psp_main.o src/psp.o src/psp_network.o src/psp_utility.o src/psp_diag.o src/psp_perf.o src/psp_tls.o src/psp_kirk.o $(KIRK_BUILD)/embedded.o $(KIRK_BUILD)/kirk_imports.o src/psp_memory.o src/psp_oom.o src/psp_nf_ui.o src/psp_nf_icons.o src/psp_me_draw.o src/psp/pspgu.o \
  src/psp/screen/Screen.o src/psp/vram/valloc.o src/psp/danzeff/danzeff.o
 
 OBJS = $(LINKS_OBJS) $(PSP_OBJS)
@@ -57,6 +59,7 @@ OBJS = $(LINKS_OBJS) $(PSP_OBJS)
 src/psp_memory.o src/psp_oom.o: CFLAGS += -fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc -fno-builtin-free
 src/psp_memory.o src/psp_main.o src/session.o src/psp_nf_ui.o: src/psp_memory.h
 src/psp_nf_ui.o src/session.o src/view.o src/view_gr.o src/bfu.o: src/psp_nf_ui.h
+src/psp_nf_ui.o src/default.o: src/psp_diag.h
 src/psp_nf_ui.o src/psp_nf_icons.o: src/psp_nf_icons.h
 src/psp_diag.o src/psp_utility.o src/psp_network.o src/psp_main.o src/main.o src/psp_memory.o src/psp_oom.o src/select.o src/sched.o src/psp/pspgu.o: src/psp_diag.h
 src/psp_oom.o src/psp_main.o src/select.o src/session.o: src/psp_oom.h
@@ -80,7 +83,40 @@ LIBS := -lme-core -lme-core-lib $(LIBS)
 # the ME entry code is only reachable from the ME itself: keep it through --gc-sections
 LDFLAGS += -Wl,--undefined=meLibHandler
 endif
-EXTRA_CLEAN = $(ME_PREFIX) $(ME_DIR)/build-psp
+EXTRA_CLEAN = $(KIRK_BUILD) $(ME_PREFIX) $(ME_DIR)/build-psp
+
+# ---- KIRK 0x0F randomness helper (kernel PRX embedded into the EBOOT) ----
+# Separate module/library ("kirkrng") so it never clashes with the ME core's "kcall".
+$(KIRK_BUILD):
+	mkdir -p $(KIRK_BUILD)
+
+$(KIRK_BUILD)/exports.c: $(KIRK_DIR)/kernel/exports.exp | $(KIRK_BUILD)
+	psp-build-exports -b $< > $@
+
+$(KIRK_BUILD)/kirkrng.elf: $(KIRK_DIR)/kernel/main.c $(KIRK_BUILD)/exports.c
+	psp-gcc -Os -G0 -Wall -Wno-narrowing -I$(PSPSDK)/include -nostartfiles -Wl,-q \
+		-Wl,-T$(PSPSDK)/lib/linkfile.prx -Wl,-zmax-page-size=128 -Wl,--strip-all \
+		$^ -L$(PSPSDK)/lib -lpspkernel -o $@
+
+$(KIRK_BUILD)/kirkrng.prx: $(KIRK_BUILD)/kirkrng.elf
+	psp-prxgen $< $@
+	psp-fixup-imports $@
+
+$(KIRK_BUILD)/embedded.c: $(KIRK_BUILD)/kirkrng.prx
+	cd $(KIRK_BUILD) && xxd -i kirkrng.prx > embedded.c
+
+# psp-build-exports -s writes <library>.S into the current directory (it does
+# not print to stdout), so run it inside the build dir and use that file.
+$(KIRK_BUILD)/kirkrng.S: $(KIRK_DIR)/kernel/exports.exp | $(KIRK_BUILD)
+	cd $(KIRK_BUILD) && psp-build-exports -s $(abspath $<)
+
+$(KIRK_BUILD)/kirk_imports.o: $(KIRK_BUILD)/kirkrng.S
+	psp-gcc -I$(PSPSDK)/include -I$(PSPSDK)/lib -c $< -o $@
+
+$(KIRK_BUILD)/embedded.o: $(KIRK_BUILD)/embedded.c
+	psp-gcc -Os -G0 -c $< -o $@
+
+src/psp_tls.o src/psp_kirk.o: $(KIRK_DIR)/kirk_rng.h src/psp_kirk.h
 
 .PHONY: all tls-deps tls-check dist clean-dist clean-tls psplink-run
 all: tls-check $(TARGET).prx EBOOT.PBP dist
@@ -175,7 +211,7 @@ dist: EBOOT.PBP
 	cp .links/font_data.bin dist/Links2/.links/font_data.bin
 	cp .links/ca_bundle.der dist/Links2/.links/ca_bundle.der
 	mkdir -p dist/Links2/docs
-	cp docs/README.md docs/CONTROLS.md docs/TLS.md docs/PSPLINK.md docs/MILESTONE-2.md docs/MILESTONE-3.md docs/NETWORK_RECOVERY.md dist/Links2/docs/
+	cp docs/README.md dist/Links2/docs/
 
 clean-dist:
 	rm -rf dist

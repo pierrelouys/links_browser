@@ -60,14 +60,13 @@ its expected 126,910-byte size before building.
 ## Random seed and clock
 
 wolfSSL's Hash-DRBG needs a seed callback because the PSP does not provide
-`/dev/urandom`. The local `links2_tls_seed()` hook expands the PSP monotonic
-system-time counter and an incrementing counter through SHA-256. It is automatic:
-**no controller input, no analog-stick sweep, no confirmation screen, no seed
-file and no startup delay**.
-
-This is only a compatibility-quality seed source, not cryptographic entropy.
-It is deliberately simple because the target is ordinary page access, not
-sensitive logins. wolfSSL's own Hash-DRBG expands the seed for TLS protocol use.
+`/dev/urandom`. The local `links2_tls_seed()` hook draws seed bytes from KIRK
+command `0x0F` (KIRK's hardware-noise-seeded generator) through a small kernel
+helper module (`third_party/kirk-rng`, loaded from an embedded PRX at TLS init).
+Each draw yields 20 bytes; larger requests use several draws. There is no
+software fallback: if the KIRK helper cannot load or a draw fails, HTTPS stays
+disabled and plain HTTP keeps working. It is automatic: **no controller input,
+no seed file and no startup delay**.
 
 `LowResTimer()` and `TimeNowInMilliseconds()` use the PSP monotonic
 system-time counter for TLS session and ticket timers. `XTIME()` is deliberately

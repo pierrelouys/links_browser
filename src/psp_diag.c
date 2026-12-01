@@ -22,6 +22,8 @@
 #define DIAG_CWD_CAPACITY 512
 #define DIAG_PATH_CAPACITY 768
 
+int psp_logging = 1;
+static int diag_startup_done;
 static char diag_path[DIAG_PATH_CAPACITY];
 static volatile int diag_ready;
 static SceUID diag_fd = -1;
@@ -271,6 +273,40 @@ int psp_diag_init(void)
         return -1;
     }
 
+    /* First start only: honour "logging 0" in .links/links.cfg before any
+     * file is created, so a disabled log leaves nothing behind. */
+    if (!diag_startup_done) {
+        char cfg_path[DIAG_PATH_CAPACITY + 16];
+        static char cfg[4096];
+        SceUID cfd;
+        int n;
+        diag_startup_done = 1;
+        n = snprintf(cfg_path, sizeof(cfg_path), "%.*s.links/links.cfg",
+            (int)(strlen(diag_path) - strlen(DIAG_LOG_BASENAME)), diag_path);
+        if (n > 0 && n < (int)sizeof(cfg_path)) {
+            cfd = sceIoOpen(cfg_path, PSP_O_RDONLY, 0);
+            if (cfd >= 0) {
+                int got = sceIoRead(cfd, cfg, sizeof(cfg) - 2);
+                sceIoClose(cfd);
+                if (got > 0) {
+                    char *line;
+                    cfg[0 + got] = 0;
+                    for (line = cfg; line && *line; ) {
+                        if (!strncmp(line, "logging 0", 9) &&
+                            (line[9] == 0 || line[9] == '\r' || line[9] == '\n' || line[9] == ' '))
+                            psp_logging = 0;
+                        line = strchr(line, '\n');
+                        if (line) line++;
+                    }
+                }
+            }
+        }
+        if (!psp_logging) {
+            diag_path[0] = 0;
+            return 0;
+        }
+    }
+
     fd = sceIoOpen(diag_path,
         PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC | PSP_O_APPEND, 0666);
     if (fd < 0) {
@@ -354,7 +390,7 @@ void psp_diag_log(const char *tag, const char *format, ...)
     int line_length;
     unsigned long tick;
 
-    if (!diag_ready || !format) return;
+    if (!diag_ready || !psp_logging || !format) return;
     if (!diag_verbose && diag_tag_is_noisy(tag)) return;
 
     va_start(ap, format);
@@ -371,6 +407,29 @@ void psp_diag_log(const char *tag, const char *format, ...)
     PSP_PERF_DIAG_BEGIN();
     diag_write_line_ex(line, line_length, diag_tag_forces_flush(tag));
     PSP_PERF_DIAG_END();
+}
+
+void psp_diag_apply_setting(void)
+{
+    int locked = 0;
+
+    if (psp_logging) {
+        if (!diag_ready) psp_diag_init();
+        return;
+    }
+    if (!diag_ready) return;
+    psp_diag_log("BOOT", "logging turned off by user setting");
+    if (diag_sema >= 0) {
+        if (sceKernelWaitSema(diag_sema, 1, NULL) < 0) return;
+        locked = 1;
+    }
+    diag_ready = 0;
+    if (diag_fd >= 0) {
+        diag_flush_locked();
+        sceIoClose(diag_fd);
+        diag_fd = -1;
+    }
+    if (locked) sceKernelSignalSema(diag_sema, 1);
 }
 
 void psp_diag_close(void)

@@ -3406,6 +3406,11 @@ void send_event(struct session *ses, struct event *ev)
 		print_screen_status(ses);
 	}
 	if (ev->ev == EV_KBD) {
+#if defined(PSP) && defined(G)
+		/* L/R (history back/forward) are browser keys: handle them before the page
+		 * so a page's JavaScript key handlers or a focused form field cannot swallow them. */
+		if (F && (ev->x == PSP_NF_KEY_BACK || ev->x == PSP_NF_KEY_FORWARD) && psp_nf_handle_key(ses, ev)) goto x;
+#endif
 		if (send_to_frame(ses, ev)) return;
 #if defined(PSP) && defined(G)
 		if (F && psp_nf_handle_key(ses, ev)) goto x;

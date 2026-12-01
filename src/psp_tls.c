@@ -17,7 +17,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include <wolfssl/wolfcrypt/sha256.h>
+#include "psp_kirk.h"
 #include "ca_bundle.h"
 
 #ifndef WOLFSSL_SUCCESS
@@ -36,9 +36,6 @@
 static WOLFSSL_CTX *tls_context;
 static int tls_ready;
 
-#define TLS_RNG_SEED_SIZE 32
-static unsigned char tls_rng_state[TLS_RNG_SEED_SIZE];
-static unsigned int tls_rng_counter;
 static int tls_rng_ready;
 
 /* wolfSSL uses XTIME for ASN.1/X.509 certificate validity dates. That must
@@ -83,67 +80,25 @@ long long TimeNowInMilliseconds(void)
     return (long long)(sceKernelGetSystemTimeWide() / 1000ULL) + 1LL;
 }
 
-/* wolfSSL needs a seed source, but the PSP exposes no application
- * hardware RNG. Mix monotonic system time and a changing counter with SHA-256.
- * This intentionally small source is not cryptographically strong; it avoids
- * any controller ritual, persistent seed file, or startup delay. */
-static int tls_rng_mix(void)
-{
-    struct {
-        unsigned long long ticks;
-        unsigned int counter;
-        uintptr_t stack_address;
-    } sample;
-    wc_Sha256 sha;
-    int result;
-
-    memset(&sample, 0, sizeof(sample));
-    sample.ticks = sceKernelGetSystemTimeWide();
-    sample.counter = ++tls_rng_counter;
-    sample.stack_address = (uintptr_t)&sample;
-
-    result = wc_InitSha256(&sha);
-    if (result != 0) return result;
-    result = wc_Sha256Update(&sha, tls_rng_state, sizeof(tls_rng_state));
-    if (result == 0)
-        result = wc_Sha256Update(&sha, (const unsigned char *)&sample, sizeof(sample));
-    if (result == 0)
-        result = wc_Sha256Final(&sha, tls_rng_state);
-    wc_Sha256Free(&sha);
-    return result;
-}
-
+/* wolfSSL seed source: KIRK command 0x0F (hardware-noise-seeded) via the
+ * embedded kernel helper. No fallback: if KIRK fails, HTTPS stays disabled. */
 static int tls_rng_init(void)
 {
-    memset(tls_rng_state, 0, sizeof(tls_rng_state));
-    tls_rng_counter = 0;
+    unsigned char probe[20];
+    tls_rng_ready = 0;
+    if (psp_kirk_init() != 0) return -1;
+    if (psp_kirk_random(probe, sizeof(probe)) != 0) return -1;
+    memset(probe, 0, sizeof(probe));
     tls_rng_ready = 1;
-    /* One fast monotonic-time/counter mix is enough to initialize the DRBG. */
-    if (tls_rng_mix() != 0) {
-        tls_rng_ready = 0;
-        memset(tls_rng_state, 0, sizeof(tls_rng_state));
-        psp_diag_log("TLS_RNG", "SHA-256 seed mixer failed");
-        return -1;
-    }
-    psp_diag_log("TLS_RNG", "automatic PSP seed initialized (not cryptographic entropy)");
     return 0;
 }
 
-/* Custom wolfSSL seed hook. wolfSSL's own Hash-DRBG expands this seed for TLS
- * randoms and ephemeral keys. Refresh state for every block so consecutive
- * requests do not reuse the same output. */
+/* Custom wolfSSL seed hook; wolfSSL's Hash-DRBG expands this seed. */
 int links2_tls_seed(unsigned char *output, unsigned int size)
 {
     if (!output && size) return -1;
     if (!tls_rng_ready) return -1;
-    while (size) {
-        unsigned int take = size < TLS_RNG_SEED_SIZE ? size : TLS_RNG_SEED_SIZE;
-        if (tls_rng_mix() != 0) return -1;
-        memcpy(output, tls_rng_state, take);
-        output += take;
-        size -= take;
-    }
-    return 0;
+    return psp_kirk_random(output, size);
 }
 
 /* Require wolfSSL's complete peer-certificate verification result, including
@@ -523,10 +478,7 @@ void psp_tls_finish(void)
         wolfSSL_CTX_free(tls_context);
         tls_context = NULL;
     }
-    if (tls_rng_ready) {
-        memset(tls_rng_state, 0, sizeof(tls_rng_state));
-        tls_rng_ready = 0;
-    }
+    tls_rng_ready = 0;
     if (tls_ready) wolfSSL_Cleanup();
     tls_ready = 0;
 }

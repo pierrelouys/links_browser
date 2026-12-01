@@ -7,6 +7,10 @@ extern "C" {
 
 /* Persistent PSP diagnostics for input, cursor, callbacks, rendering, and networking. */
 int psp_diag_init(void);
+/* Master logging switch (config option "logging", default on). */
+extern int psp_logging;
+/* Applies psp_logging at run time: closes the log when off, reopens it when on. */
+void psp_diag_apply_setting(void);
 int psp_diag_redirect_stdio(void);
 const char *psp_diag_path(void);
 void psp_diag_log(const char *tag, const char *format, ...);

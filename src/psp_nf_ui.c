@@ -15,6 +15,7 @@
 
 #include "links.h"
 #include "psp_nf_ui.h"
+#include "psp_diag.h"
 #include "psp_nf_icons.h"
 #include "psp.h"
 
@@ -1738,7 +1739,7 @@ static void nf_help_func(struct window *win, struct event *ev, int fwd)
 /* ------------------------------------------------------------------ */
 /* settings                                                            */
 
-enum { NS_IMAGES, NS_TABLES, NS_FRAMES, NS_JS, NS_COOKIES, NS_N };
+enum { NS_IMAGES, NS_TABLES, NS_FRAMES, NS_JS, NS_COOKIES, NS_LOGGING, NS_N };
 
 static const char *nfs_name(int i)
 {
@@ -1748,6 +1749,7 @@ static const char *nfs_name(int i)
 		case NS_FRAMES: return "Frames";
 		case NS_JS: return "JavaScript";
 		case NS_COOKIES: return "Cookies";
+		case NS_LOGGING: return "Logging";
 	}
 	return "";
 }
@@ -1765,6 +1767,7 @@ static const char *nfs_value(struct session *ses, int i)
 			return "Unavailable";
 #endif
 		case NS_COOKIES: return accept_cookies == 2 ? "Accept All" : accept_cookies == 1 ? "Ask" : "Reject";
+		case NS_LOGGING: return psp_logging ? "On" : "Off";
 	}
 	return "";
 }
@@ -1781,6 +1784,7 @@ static void nfs_change(struct session *ses, int i)
 #endif
 			break;
 		case NS_COOKIES: accept_cookies = accept_cookies == 2 ? 1 : accept_cookies == 1 ? 0 : 2; break;
+		case NS_LOGGING: psp_logging = !psp_logging; psp_diag_apply_setting(); break;
 	}
 	memcpy(&dds, &ses->ds, sizeof(struct document_setup));
 	write_html_config(ses->term);

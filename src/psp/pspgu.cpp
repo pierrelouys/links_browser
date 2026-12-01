@@ -31,6 +31,7 @@
 #define PSP_DPAD_REPEAT_US  45000UL
 /* Square + analog page scrolling. */
 #define PSP_SCROLL_DEADZONE 24
+#define PSP_L_PAN_DEADZONE 40	/* L + stick: deflection needed to count as panning */
 #define PSP_SCROLL_MIN_INTERVAL_US 33000UL
 #define PSP_SCROLL_MAX_PX_PER_SEC 1400.0f
 
@@ -989,11 +990,17 @@ void pspInputThread(void *)
 			else if (pad.Buttons & PSP_CTRL_LTRIGGER)
 			{
 				int old_row_offset = s_BbRowOffset;
-				if (analog_active) l_used = 1;
 				int old_col_offset = s_BbColOffset;
+				int pan_ax = (int)pad.Lx - 128, pan_ay = (int)pad.Ly - 128;
+				/* The stick never rests at exactly 128, so only a deflection past the
+				 * dead zone counts as panning; drift must neither pan the view nor
+				 * cancel the L-tap back action. */
+				if ((pan_ax < 0 ? -pan_ax : pan_ax) <= PSP_L_PAN_DEADZONE) deltax = 0;
+				if ((pan_ay < 0 ? -pan_ay : pan_ay) <= PSP_L_PAN_DEADZONE) deltay = 0;
+				if ((pan_ax < 0 ? -pan_ax : pan_ax) > PSP_L_PAN_DEADZONE ||
+				    (pan_ay < 0 ? -pan_ay : pan_ay) > PSP_L_PAN_DEADZONE) l_used = 1;
 				s_BbRowOffset += deltay;
 				s_BbColOffset += deltax;
-				if (analog_active) l_used = 1;
 
 				if (s_BbRowOffset < 0) s_BbRowOffset = 0;
 				if (s_BbColOffset < 0) s_BbColOffset = 0;

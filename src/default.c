@@ -421,6 +421,9 @@ void load_config_file(unsigned char *prefix, unsigned char *name)
 	mem_free(config_file);
 }
 
+extern int psp_logging;
+extern void psp_diag_apply_setting(void);
+
 void load_config(void)
 {
 #ifdef SHARED_CONFIG_DIR
@@ -429,6 +432,7 @@ void load_config(void)
 	load_config_file(links_home, "links.cfg");
 	load_config_file(links_home, "html.cfg");
 	load_config_file(links_home, "user.cfg");
+	psp_diag_apply_setting();
 }
 
 /* prefix: directory
@@ -1547,6 +1551,7 @@ struct option links_options[] = {
 	{1, gen_cmd, num_rd, num_wr, 0, 1, &dither_images, "dither_images", "dither-images"},
 	{1, gen_cmd, num_rd, num_wr, 0, 2, &display_optimize, "display_optimize", "display-optimize"},
 	{1, gen_cmd, num_rd, num_wr, 0, 2, &gamma_bits, "gamma_correction", "gamma-correction"},
+	{1, gen_cmd, num_rd, num_wr, 0, 1, &psp_logging, "logging", "logging"},
 	{1, gen_cmd, num_rd, num_wr, 0, 1, &js_enable, "enable_javascript", "enable-javascript"},
 	{1, gen_cmd, num_rd, num_wr, 0, 1, &js_verbose_errors, "verbose_javascript_errors", "js.verbose-errors"},
 	{1, gen_cmd, num_rd, num_wr, 0, 1, &js_verbose_warnings, "verbose_javascript_warnings", "js.verbose-warnings"},
