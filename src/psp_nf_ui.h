@@ -21,7 +21,7 @@ struct event;
 
 /* Pseudo key codes the PSP input code sends to the browser window.  They sit
  * in the F-key range, which the PSP never otherwise produces. */
-#define PSP_NF_KEY_BACKSTOP	KBD_F5	/* unused (Circle is Enter)           */
+#define PSP_NF_KEY_BACKSTOP	KBD_F5	/* unused (Circle is Escape)         */
 #define PSP_NF_KEY_ADDRESS	KBD_F6	/* Select: edit the address        */
 #define PSP_NF_KEY_FORWARD	KBD_F7	/* R tap: forward                     */
 #define PSP_NF_KEY_FULLSCREEN	KBD_F8	/* unused (consumed)                  */

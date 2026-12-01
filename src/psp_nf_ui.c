@@ -626,9 +626,13 @@ static void nf_tick(void *data)
 	int busy = 0;
 	(void)data;
 	foreach(ses, sessions) {
-		if (ses->term && ses->term->dev && ses->win && nf_is_loading(ses)) {
-			busy = 1;
-			nf_phase++;
+		if (ses->term && ses->term->dev && ses->win) {
+			if (nf_is_loading(ses)) {
+				busy = 1;
+				nf_phase++;
+			}
+			/* Repaint the bars on every tick (not only while loading): page
+			 * redraws can paint over them without redrawing them. */
 			if (psp_nf_page_has_focus()) draw_to_window(ses->win, nf_draw_both, ses);
 		}
 	}
@@ -677,7 +681,7 @@ enum {	/* actions */
 	A_CLOSEBR_Y, A_TEXTSIZE, A_ENCODING, A_DISPMODE, A_SETTINGS, A_DEL_COOKIES,
 	A_DEL_COOKIES_Y, A_DEL_CACHE, A_DEL_CACHE_Y, A_DEL_AUTH, A_DEL_AUTH_Y,
 	A_DEL_INPUT, A_DEL_INPUT_Y, A_CONNSTAT, A_SEARCHWEB, A_FIND, A_FINDNEXT,
-	A_BM_ADD, A_BM_DEL, A_HIST_BM, A_SIZE_BASE = 100, A_ENC_BASE = 200,
+	A_BM_ADD, A_BM_DEL, A_HIST_BM, A_SAVE_PAGE, A_SAVE_FMT, A_DOWNLOADS, A_SIZE_BASE = 100, A_ENC_BASE = 200,
 	A_MODE_BASE = 300
 };
 
@@ -727,6 +731,7 @@ static void nf_msg_func(struct window *, struct event *, int);
 static void nf_help_func(struct window *, struct event *, int);
 static void nf_set_func(struct window *, struct event *, int);
 
+void downloads_menu(struct terminal *, void *, struct session *);
 static void nf_do(int act);
 static void nf_pop_open(int kind);
 static void nf_list_open(int kind);
@@ -1171,6 +1176,9 @@ static void nf_pop_build(int kind)
 			https = nf_is_https(u);
 			if (u) mem_free(u);
 			nf_pop_add("Address Entry", A_ADDR, 1);
+			nf_pop_add("Save Page", A_SAVE_PAGE, 1);
+			nf_pop_add("Save Formatted Page", A_SAVE_FMT, 1);
+			nf_pop_add("Downloads", A_DOWNLOADS, 1);
 			nf_pop_add("Save Link Target", A_SAVE_LINK, is_link);
 			nf_pop_add("Save Image", A_SAVE_IMG, has_img);
 			nf_pop_add("Page Information", A_PAGEINFO, 1);
@@ -1249,12 +1257,9 @@ static void nf_pop_geom(struct terminal *term)
 	if (rows * NF_ROW_H > avail) rows = avail / NF_ROW_H;
 	nfp.rows = rows;
 	nfp.h = rows * NF_ROW_H + 4;
-	if (nfp.kind == K_FILE) {
-		w = 240;
-		nfp.x = 0;
-		nfp.y = NF_TITLE_H + NF_ADDR_H;
-	} else {
-		if (nfp.kind == K_TOOLS) nfp.x = 134;
+	{
+		if (nfp.kind == K_FILE) nfp.x = 4;
+		else if (nfp.kind == K_TOOLS) nfp.x = 134;
 		else if (nfp.kind == K_SEARCH) nfp.x = nf_icon_x[NF_SEARCH] - w / 2;
 		else nfp.x = W - w - 6;
 		if (nfp.x + w > W - 4) nfp.x = W - 4 - w;
@@ -1483,7 +1488,7 @@ static void nf_lst_draw(struct terminal *term, void *data)
 	}
 	cy = H - NF_ICON_H / 2;
 	nf_hint(dev, 160, cy, nf_g_cross, "Enter");
-	nf_hint(dev, 262, cy, nf_g_sq, "Back");
+	nf_hint(dev, 262, cy, nf_g_circle, "Back");
 	nf_hint(dev, 400, cy, nf_g_tri, "Options");
 }
 
@@ -1687,7 +1692,7 @@ static void nf_help_draw(struct terminal *term, void *data)
 	drv->fill_area(dev, 190, 86, 250, 87, ink);
 	drv->fill_area(dev, 170, 104, 250, 105, ink);
 	nf_text_row(dev, ST_HELP, 258, 61, 14, W, S("Display Menu"));
-	nf_text_row(dev, ST_HELP, 258, 79, 14, W, S("Stop loading (Enter in menus)"));
+	nf_text_row(dev, ST_HELP, 258, 79, 14, W, S("Stop loading / Back in menus"));
 	nf_text_row(dev, ST_HELP, 258, 97, 14, W, S("Click / Open Links"));
 	/* combos */
 	y = 122;
@@ -1701,13 +1706,13 @@ static void nf_help_draw(struct terminal *term, void *data)
 			"L + Analog Stick :  Pan Zoomed View",
 			"L + Cross :  Zoom In / Out",
 			"L / R :  Back / Forward",
-			"Square (tap) :  Back in menus"
+			"Circle :  Stop / Cancel / Back"
 		};
 		for (i = 0; i < 9; i++) {
 			nf_text_row(dev, ST_HELP, 40, y + i * 14, 14, W - 20, S(lines[i]));
 		}
 	}
-	nf_draw_glyph(dev, nf_g_sq, 9, 9, W / 2 - 22, H - 18, 1, ink, ink);
+	nf_draw_glyph(dev, nf_g_circle, 9, 9, W / 2 - 22, H - 18, 1, ink, ink);
 	nf_text_row(dev, ST_HELP, W / 2 - 8, H - 22, 16, W, S("Back"));
 }
 
@@ -1800,7 +1805,7 @@ static void nf_set_draw(struct terminal *term, void *data)
 	}
 	cy = H - NF_ICON_H / 2;
 	nf_hint(dev, 160, cy, nf_g_cross, "Change");
-	nf_hint(dev, 262, cy, nf_g_sq, "Back");
+	nf_hint(dev, 262, cy, nf_g_circle, "Back");
 }
 
 static void nf_set_func(struct window *win, struct event *ev, int fwd)
@@ -1874,6 +1879,9 @@ static void nf_do(int act)
 	}
 	switch (act) {
 		case A_ADDR: if (nf_win_bar) nf_edit_begin(EK_ADDR); break;
+		case A_SAVE_PAGE: nf_close_all(); save_as(term, NULL, ses); break;
+		case A_SAVE_FMT: nf_close_all(); menu_save_formatted(term, NULL, ses); break;
+		case A_DOWNLOADS: nf_close_all(); downloads_menu(term, NULL, ses); break;
 		case A_SAVE_LINK: nf_close_all(); send_download(term, NULL, ses); break;
 		case A_SAVE_IMG: nf_close_all(); send_download_image(term, NULL, ses); break;
 		case A_PAGEINFO: {

@@ -1179,12 +1179,6 @@ void pspInputThread(void *)
 					}
 					cross_route = 0;
 				}
-				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_SQUARE))
-				{
-					/* Square doubles as the scroll modifier: only a plain tap is Escape
-					 * (Back in the tool bar, menus and lists). */
-					if (!square_scrolled && modal && current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_ESC, fl);
-				}
 				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_TRIANGLE))
 				{
 					/* Triangle: display menu (tool bar); Options inside lists */
@@ -1192,9 +1186,8 @@ void pspInputThread(void *)
 				}
 				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_CIRCLE))
 				{
-					/* Circle: stop the connection / loading on the page (psp_nf_handle_key
-					 * turns ESC into a stop); Enter / activate inside menus and lists */
-					if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, modal ? KBD_ENTER : KBD_ESC, fl);
+					/* Circle never confirms: it cancels / stops loading / goes back in menus */
+					if (current_virtual_device) current_virtual_device->keyboard_handler(current_virtual_device, KBD_ESC, fl);
 				}
 				else if (IS_BUTTON_PRESSED(oldButtonMask, PSP_CTRL_LTRIGGER))
 				{

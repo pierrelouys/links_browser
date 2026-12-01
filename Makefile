@@ -11,6 +11,7 @@ TARGET = Links2
 EXTRA_TARGETS = EBOOT.PBP
 BUILD_PRX = 1
 PSP_EBOOT_TITLE = Links2 PSP
+PSP_EBOOT_ICON = ICON0.PNG
 # Request the extended user-memory partition (PARAM.SFO MEMSIZE=1) so PSP-2000
 # and later get their extra RAM; the runtime heap adapts to whatever is free.
 PSP_LARGE_MEMORY = 1
