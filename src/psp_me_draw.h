@@ -2,8 +2,7 @@
  * uncached memory, the ME does the pixel work into the virtual framebuffer.
  * The ring replaces the framebuffer lock for drawing; me_draw_fence() waits for it to drain and
  * must be called before anything reads (or writes directly to) the framebuffer.
- *
- * NH_USE_ME defined: real ME worker.  Otherwise the same commands run synchronously on the CPU. */
+ */
 #ifndef PSP_ME_DRAW_H
 #define PSP_ME_DRAW_H
 
@@ -12,7 +11,7 @@ extern "C" {
 #endif
 
 /* Allocate the virtual framebuffer in main RAM (uncached alias, 64-byte aligned, zeroed) so the ME can
- * write it; returns NULL when the ME is not used (caller then keeps its VRAM buffer). */
+ * write it; exits the app if the allocation fails. */
 void *me_draw_alloc_fb(unsigned size);
 /* Start the ME worker (idempotent). Exits the app if the ME does not come up. */
 int me_draw_start(void);

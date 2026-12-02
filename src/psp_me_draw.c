@@ -8,7 +8,6 @@
 #define DLOG(...) psp_diag_log("ME_DRAW", __VA_ARGS__)
 #define LOG_FIRST_OPS 24u
 
-#ifdef NH_USE_ME
 #include <me-core-mapper/me-core.h>   /* defines the ME entry code: include exactly once */
 #define PLAT_UC(p) ((volatile void *)(0x40000000u | (uintptr_t)(p)))
 #define PLAT_WB(p, n) sceKernelDcacheWritebackRange((void *)(p), (unsigned)(n))
@@ -16,15 +15,7 @@
 #define PLAT_WBINV_ALL() sceKernelDcacheWritebackInvalidateAll()
 #define PLAT_SYNC() asm volatile("sync" ::: "memory")
 #define PLAT_NOW_MS() ((unsigned int)(sceKernelGetSystemTimeLow() / 1000u))
-#endif
 
-#ifdef NH_USE_ME
-#define PLAT_UC_OR_PLAIN(p) PLAT_UC(p)
-#define PLAT_WB_SRC(p, n) PLAT_WB(p, n)
-#else
-#define PLAT_UC_OR_PLAIN(p) (p)
-#define PLAT_WB_SRC(p, n) ((void)(p), (void)(n))
-#endif
 
 #define ME_MAGIC 0xC0DEC0DEu
 #define RING_N 256u                 /* entries, power of two */
@@ -56,7 +47,7 @@ static volatile MeDrawRing *g_ring;     /* uncached alias; read once by the ME a
 static uint32_t g_head;                 /* host copy of head */
 static int g_state;                     /* 0 untried, 1 running */
 
-/* ------------------------------------------------------------- pixel work (ME or CPU) */
+/* ------------------------------------------------------------- pixel work (runs on the ME) */
 
 static void draw_exec(volatile MeDrawRing *r, volatile uint32_t *e) {
     uint32_t op = e[0], off = e[1], rb = e[2], rows = e[3], a = e[4], skip = e[5];
@@ -65,9 +56,7 @@ static void draw_exec(volatile MeDrawRing *r, volatile uint32_t *e) {
     uint32_t y;
     if (op == OP_BLIT) {
         const uint8_t *src = (const uint8_t *)(uintptr_t)a;
-#ifdef NH_USE_ME
         meLibDcacheInvalidateRange(a & ~63u, ((e[6] + (a & 63u)) + 63u) & ~63u);
-#endif
         for (y = 0; y < rows; y++) {
             if ((((uintptr_t)dst | (uintptr_t)src | rb) & 3u) == 0) {
                 volatile uint32_t *d = (volatile uint32_t *)dst;
@@ -98,7 +87,6 @@ static void draw_exec(volatile MeDrawRing *r, volatile uint32_t *e) {
     }
 }
 
-#ifdef NH_USE_ME
 __attribute__((noinline, aligned(4)))
 void meLibOnProcess(void) {
     volatile MeDrawRing *r;
@@ -129,11 +117,9 @@ void meLibOnProcess(void) {
         }
     }
 }
-#endif
 
 /* ------------------------------------------------------------------------- host side */
 
-#ifdef NH_USE_ME
 /* ---- kernel-mode probe (run through kcall.prx, seg 0): what did meLibDefaultInit really leave behind? ---- */
 static volatile uint32_t g_probe[8];
 static int g_kcall_ok;      /* kcall.prx is loaded: kcall() may be used */
@@ -216,33 +202,22 @@ static void wait_tail(uint32_t target) {
         }
     }
 }
-#endif
 
 void *me_draw_alloc_fb(unsigned size) {
-#ifdef NH_USE_ME
     void *raw = memalign(64, (size + 63u) & ~63u);
-    if (!raw) { DLOG("alloc_fb: memalign(%u) FAILED, keeping VRAM buffer", size); return NULL; }
+    if (!raw) me_draw_dead("alloc_fb: out of memory for the RAM framebuffer");
     memset(raw, 0, size);
     PLAT_WBINV(raw, (size + 63u) & ~63u);
     DLOG("alloc_fb: RAM framebuffer %p size=%u (uncached alias %p); ME cannot write VRAM", raw, size, (void *)PLAT_UC(raw));
     return (void *)PLAT_UC(raw);
-#else
-    (void)size;
-    return NULL;
-#endif
 }
 
 int me_draw_start(void) {
     if (g_state) return 1;
     g_state = 1;
     DLOG("start: begin ring_store=%p size=%u entries=%u", (void *)&g_ring_store, (unsigned)sizeof(g_ring_store), RING_N);
-#ifdef NH_USE_ME
     DLOG("start: mode=real ME; meLibOnProcess=%p", (void *)meLibOnProcess);
-#else
-    DLOG("start: mode=CPU synchronous (ME_DRAW=0)");
-#endif
-    g_ring = (volatile MeDrawRing *)PLAT_UC_OR_PLAIN(&g_ring_store);
-#ifdef NH_USE_ME
+    g_ring = (volatile MeDrawRing *)PLAT_UC(&g_ring_store);
     DLOG("start: g_ring uncached alias=%p", (void *)g_ring);
     PLAT_WBINV(&g_ring_store, sizeof(g_ring_store));
     DLOG("start: WBINV ring done");
@@ -271,18 +246,12 @@ int me_draw_start(void) {
         }
         DLOG("start: ME answered after %u ms, me_stage=%u", PLAT_NOW_MS() - t0, (unsigned)g_ring->dbg_stage);
     }
-#else
-    memset((void *)g_ring, 0, sizeof(g_ring_store));
-    g_head = 0;
-#endif
     DLOG("start: done");
     return 1;
 }
 
 void me_draw_fence(void) {
-#ifdef NH_USE_ME
     if (g_ring->tail != g_head) wait_tail(g_head);
-#endif
     {
         static unsigned int calls;
         if (++calls <= 4u) DLOG("fence #%u ok head=%u", calls, (unsigned)g_head);
@@ -296,17 +265,13 @@ void me_draw_configure(void *base, int pitch_bytes, int pixel_bytes) {
     g_ring->base = (uint32_t)(uintptr_t)base;
     g_ring->pitch = (uint32_t)pitch_bytes;
     g_ring->psz = (uint32_t)pixel_bytes;
-#ifdef NH_USE_ME
     PLAT_SYNC();
-#endif
     DLOG("configure: done");
 }
 
 static volatile uint32_t *ring_slot(void) {
     if (!g_state || !g_ring) { DLOG("ring_slot called before me_draw_start"); }
-#ifdef NH_USE_ME
     if (g_head - g_ring->tail >= RING_N) wait_tail(g_head - RING_N + 1u);
-#endif
     return g_ring->e[g_head & RING_MASK];
 }
 
@@ -318,21 +283,17 @@ static void log_op(const char *name, volatile uint32_t *e) {
 }
 
 static void ring_commit(volatile uint32_t *e) {
-#ifdef NH_USE_ME
     PLAT_SYNC();
     g_head++;
     g_ring->head = g_head;
     PLAT_SYNC();
-#else
-    draw_exec(g_ring, e);
-#endif
 }
 
 void me_draw_blit(unsigned dst_off, const void *src, unsigned row_bytes, unsigned rows, unsigned src_skip) {
     volatile uint32_t *e;
     unsigned span = src_skip * (rows - 1u) + row_bytes;
     /* the ME reads RAM: push our dirty lines out first */
-    PLAT_WB_SRC(src, span);
+    PLAT_WB(src, span);
     e = ring_slot();
     e[1] = dst_off; e[2] = row_bytes; e[3] = rows;
     e[4] = (uint32_t)(uintptr_t)src; e[5] = src_skip; e[6] = span;

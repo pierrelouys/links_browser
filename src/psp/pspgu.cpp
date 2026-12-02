@@ -97,7 +97,7 @@ typedef struct gu_param_
 	int framesize, virtframesize;
 
 	unsigned char *virtbuffer;
-	unsigned char *texbuffer;	/* what the GE samples: VRAM copy of virtbuffer when the ME draws into RAM */
+	unsigned char *texbuffer;	/* what the GE samples: VRAM copy of virtbuffer, which the ME draws into in RAM */
 
 } gu_param;
 
@@ -1395,15 +1395,12 @@ int render_thread(SceSize args, void *argp)
 				sceGuEnable( GU_TEXTURE_2D );
 				sceGuTexMode(gu_data.virt_pixel_mode, 0,0,0);
 
-				/* The ME/CPU draw into a RAM buffer, but the GE samples RAM textures ~8x slower than VRAM.
+				/* The ME draws into a RAM buffer, but the GE samples RAM textures ~8x slower than VRAM.
 				 * Copy it to VRAM sequentially first (cheap), then sample the VRAM copy. */
-				if (gu_data.texbuffer != gu_data.virtbuffer)
-				{
-					sceGuCopyImage(gu_data.virt_pixel_mode, 0, 0, gu_data.virt_sl_pixelpitch, gu_data.virt_height,
-						gu_data.virt_sl_pixelpitch, gu_data.virtbuffer, 0, 0, gu_data.virt_sl_pixelpitch, gu_data.texbuffer);
-					sceGuTexSync();
-					sceGuTexFlush();
-				}
+				sceGuCopyImage(gu_data.virt_pixel_mode, 0, 0, gu_data.virt_sl_pixelpitch, gu_data.virt_height,
+					gu_data.virt_sl_pixelpitch, gu_data.virtbuffer, 0, 0, gu_data.virt_sl_pixelpitch, gu_data.texbuffer);
+				sceGuTexSync();
+				sceGuTexFlush();
 
 				//q1
 				sceGuTexImage(0,  //mipmaplevel
@@ -1568,8 +1565,6 @@ extern "C" void psp_reset_graphic_mode()
 		psp_diag_log("GFX_INIT", "sema=%08X; valloc(%d)", (unsigned)s_gfxSema, gu_data.virtframesize);
 		gu_data.virtbuffer    = (unsigned char*)me_draw_alloc_fb(gu_data.virtframesize);
 		gu_data.texbuffer     = (unsigned char*)(CacheMask | (uintptr_t)valloc(gu_data.virtframesize));
-		if (!gu_data.virtbuffer)	/* no ME: draw straight into the VRAM buffer */
-			gu_data.virtbuffer = gu_data.texbuffer;
 		psp_diag_log("GFX_INIT", "virtbuffer=%p; starting ME draw", (void *)gu_data.virtbuffer);
 		me_draw_start();
 		psp_diag_log("GFX_INIT", "me_draw_start returned");

@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+*.sh text eol=lf
+build.sh text eol=lf
+rebuild text eol=lf
+tools/build-wolfssl text eol=lf

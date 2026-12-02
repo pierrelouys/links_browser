@@ -71,18 +71,14 @@ src/psp_network.o src/psp_utility.o src/psp/pspgu.o src/bfu.o src/jsint.o: src/p
 LIBDIR += $(TLS_BUILD)/lib
 LIBS = -lwolfssl -lstdc++ -lpng -ljpeg -lz -lm -lpsputility -lpspgum -lpspgu -lpsprtc
 
-# Media Engine draw backend (custom firmware; src/psp_me_draw.c). `make ME_DRAW=0` runs the same
-# draw commands synchronously on the main CPU instead.
-ME_DRAW ?= 1
+# Media Engine draw backend (src/psp_me_draw.c).
 ME_DIR = third_party/psp-media-engine-custom-core
 ME_PREFIX = third_party/me-core-install
-ifeq ($(ME_DRAW),1)
-CFLAGS += -DNH_USE_ME=1 -I$(ME_PREFIX)/include
+CFLAGS += -I$(ME_PREFIX)/include
 LIBDIR += $(ME_PREFIX)/lib
 LIBS := -lme-core -lme-core-lib $(LIBS)
 # the ME entry code is only reachable from the ME itself: keep it through --gc-sections
 LDFLAGS += -Wl,--undefined=meLibHandler
-endif
 EXTRA_CLEAN = $(KIRK_BUILD) $(ME_PREFIX) $(ME_DIR)/build-psp
 
 # ---- KIRK 0x0F randomness helper (kernel PRX embedded into the EBOOT) ----
@@ -165,7 +161,6 @@ src/http.o src/jsint.o: src/psp_browser_compat.h
 src/psp_me_draw.o: CFLAGS += -std=gnu99
 src/psp_me_draw.o src/psp/pspgu.o: src/psp_me_draw.h
 
-ifeq ($(ME_DRAW),1)
 # Builds the vendored Media Engine custom-core library into a private prefix (no write access to the
 # pspdev tree needed). Needs: pspdev toolchain (psp-prxgen, psp-fixup-imports, psp-build-exports), cmake, xxd.
 ME_DIR_ABS = $(abspath $(ME_DIR))
@@ -185,17 +180,13 @@ $(ME_PREFIX)/lib/libme-core.a:
 	cp $(ME_DIR_ABS)/kernel/*.h $(ME_PREFIX_ABS)/include/me-core-mapper/kernel/
 src/psp_me_draw.o: $(ME_PREFIX)/lib/libme-core.a
 $(TARGET).elf: $(ME_PREFIX)/lib/libme-core.a
-endif
 
 $(TARGET).elf: | tls-check
 
 # Drop unused function/data sections from the final PRX/ELF. Keep PSPSDK's
 # default PRX export table as a GC root; it is not referenced by app code.
 # The ME core's kcall import stubs (a library loaded at run time) stay unbound when --gc-sections is on
-# (kcall/kinit then return 0 without doing anything), so garbage collection is off while ME_DRAW=1.
-ifneq ($(ME_DRAW),1)
-LDFLAGS += -Wl,--gc-sections
-endif
+# (kcall/kinit then return 0 without doing anything), so garbage collection is off.
 LDFLAGS += -Wl,--undefined=__library_exports
 
 ifeq ($(LINK_VERBOSE),1)
@@ -210,8 +201,6 @@ dist: EBOOT.PBP
 	cp .links/bookmarks.html dist/Links2/.links/bookmarks.html
 	cp .links/font_data.bin dist/Links2/.links/font_data.bin
 	cp .links/ca_bundle.der dist/Links2/.links/ca_bundle.der
-	mkdir -p dist/Links2/docs
-	cp docs/README.md dist/Links2/docs/
 
 clean-dist:
 	rm -rf dist

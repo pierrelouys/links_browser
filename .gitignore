@@ -7,3 +7,5 @@ PBOOT.PBP
 Links2_strip.elf
 dist/
 netfront_ui/
+LINKS_BROWSER/
+.build_flags

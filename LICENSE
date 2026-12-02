@@ -1,3 +1,22 @@
+Links2 PSP (links_browser)
+
+Copyright (C) 1999 - 2005 Mikulas Patocka
+Copyright (C) 2000 - 2005 Petr Kulhavy, Karel Kulhavy, Martin Pergel
+    Links, the browser this is based on (Twibright Labs).
+Copyright (C) 2007 Raf
+    The original PSP port of Links, made as part of the PSPRadio package.
+Copyright (C) the links_browser authors
+    The later PSP work: TLS 1.3, KIRK randomness, Media Engine drawing and the NetFront-style interface.
+
+Third-party components keep their own licences; see THIRD_PARTY_NOTICES.md.
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation; either version 2 of the License, or (at your option) any later
+version. The licence text follows.
+
+------------------------------------------------------------------------------
+
 		    GNU GENERAL PUBLIC LICENSE
 		       Version 2, June 1991
 
