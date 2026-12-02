@@ -8,4 +8,5 @@ Links2_strip.elf
 dist/
 netfront_ui/
 LINKS_BROWSER/
+LINKS_BROWSER_*/
 .build_flags

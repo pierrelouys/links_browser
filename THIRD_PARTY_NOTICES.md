@@ -9,10 +9,10 @@ Links2 PSP bundles or links the following. Licence texts are in the named locati
 | wolfSSL 5.9.4-stable | `third_party/sources/wolfssl-5.9.4-stable.tar.gz`, linked statically | GNU GPL version 3 (or a commercial licence from wolfSSL). The archive contains its `COPYING` and `LICENSING` |
 | PSP Media Engine Custom Core, (c) 2025 m-c/d | `third_party/psp-media-engine-custom-core/` | MIT (`third_party/psp-media-engine-custom-core/LICENSE.md`) |
 | KIRK randomness helper, derived from the kirk-trng sample, (c) 2026 m-c/d | `third_party/kirk-rng/`, `src/psp_kirk.c` | MIT |
-| Danzeff on-screen keyboard | `src/psp/danzeff/`, key images in `graphics/` | BSD, as stated in `danzeff.h`. The image set's origin is not recorded in this repository |
+| Danzeff on-screen keyboard, by Dave Leaver ("danzel") | `src/psp/danzeff/`, key images in `graphics/` | BSD, as stated in `danzeff.h`. Archived at https://github.com/PSP-Archive/Danzeff |
 | Mozilla root certificates (119, from the `certifi` bundle dated 20 May 2026) | `.links/ca_bundle.der` | Mozilla Public License 2.0 |
 | libpng, libjpeg, zlib | linked from the PSPSDK/PSPDEV ports | their own licences |
-| Bundled font glyphs | `.links/font_data.bin` | origin and licence not recorded in this repository |
+| Bundled font glyphs | `.links/font_data.bin` | It came with Raf's PSP port and may have shipped with Links itself. Its origin and licence are not recorded in this repository |
 
 Not bundled:
 
