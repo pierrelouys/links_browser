@@ -1,4 +1,4 @@
-# links_browser
+# Links Browser
 
 Links 2.1pre23 for the PSP, with TLS 1.3, a NetFront-style interface and screen drawing on the Media Engine.
 
